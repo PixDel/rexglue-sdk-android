@@ -36,6 +36,12 @@ void AchievementToastDialog::Push(const rex::system::AchievementEvent& event) {
   queue_.push_back({event, std::chrono::steady_clock::now()});
 }
 
+bool AchievementToastDialog::WantsContinuousPaint() {
+  // A new toast is picked up by the next paint caused by a guest frame.
+  std::lock_guard<std::mutex> lock(mutex_);
+  return !queue_.empty();
+}
+
 void AchievementToastDialog::OnDraw(ImGuiIO& io) {
   auto now = std::chrono::steady_clock::now();
 

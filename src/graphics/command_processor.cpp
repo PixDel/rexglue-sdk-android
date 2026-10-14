@@ -28,6 +28,7 @@
 #include <rex/graphics/command_processor.h>
 #include <rex/graphics/flags.h>
 #include <rex/graphics/graphics_system.h>
+#include <rex/graphics/pipeline/shader/shader.h>
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/sampler_info.h>
 #include <rex/graphics/xenos.h>
@@ -918,6 +919,11 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
   uint32_t opcode = (packet >> 8) & 0x7F;
   uint32_t count = ((packet >> 16) & 0x3FFF) + 1;
   auto data_start_offset = reader->read_offset();
+  if (draw_observer_.load(std::memory_order_relaxed)) [[unlikely]] {
+    size_t header_offset = (data_start_offset + reader->capacity() - sizeof(uint32_t)) % reader->capacity();
+    observed_packet_address_ =
+        uint32_t(uintptr_t(reader->buffer()) + header_offset - uintptr_t(memory_->physical_membase()));
+  }
 
   if (reader->read_count() < count * sizeof(uint32_t)) {
     REXGPU_ERROR("ExecutePacketType3 overflow (read count {:08X}, packet count {:08X})",
@@ -1495,6 +1501,7 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
   WriteRegister(XE_GPU_REG_VGT_DRAW_INITIATOR, vgt_draw_initiator.value);
 
   bool draw_succeeded = true;
+  bool draw_issued = false;
   // TODO(Triang3l): Remove IndexBufferInfo and replace handling of all this
   // with PrimitiveProcessor when the old Vulkan renderer is removed.
   bool is_indexed = false;
@@ -1573,6 +1580,7 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
           xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode, vgt_draw_initiator.prim_type);
       draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
                                  is_indexed ? &index_buffer_info : nullptr, major_mode_explicit);
+      draw_issued = draw_succeeded;
       if (!draw_succeeded) {
         auto vgt_output_path_cntl = register_file_->Get<reg::VGT_OUTPUT_PATH_CNTL>();
         auto vgt_hos_cntl = register_file_->Get<reg::VGT_HOS_CNTL>();
@@ -1589,11 +1597,44 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
     }
   }
 
+  if (system::GpuDrawObserver observer = draw_observer_.load(std::memory_order_acquire)) [[unlikely]] {
+    system::GpuDrawInfo info{};
+    info.packet_address = observed_packet_address_;
+    info.opcode = (packet >> 8) & 0x7F;
+    info.registers = register_file_->values;
+    info.register_count = uint32_t(RegisterFile::kRegisterCount);
+    info.bin_mask = bin_mask_;
+    info.bin_select = bin_select_;
+    info.issued = draw_issued;
+    if (const Shader* vs = active_vertex_shader_) {
+      info.vertex_shader_hash = vs->ucode_data_hash();
+      if (vs->is_ucode_analyzed()) {
+        info.vertex_shader_constants = &vs->constant_register_map();
+        info.vertex_shader_memexport = vs->memexport_eM_written();
+      }
+    }
+    if (const Shader* ps = active_pixel_shader_) {
+      info.pixel_shader_hash = ps->ucode_data_hash();
+      if (ps->is_ucode_analyzed()) {
+        info.pixel_shader_constants = &ps->constant_register_map();
+        info.pixel_shader_memexport = ps->memexport_eM_written();
+      }
+    }
+    observer(draw_observer_user_, info);
+  }
+
   // If read the packed correctly, but merely couldn't execute it (because of,
   // for instance, features not supported by the host), don't terminate command
   // buffer processing as that would leave rendering in a way more inconsistent
   // state than just a single dropped draw command.
   return true;
+}
+
+void CommandProcessor::SetDrawObserver(system::GpuDrawObserver observer, void* user) {
+  // The user pointer is published before the observer (release), and read after it (acquire).
+  draw_observer_.store(nullptr, std::memory_order_release);
+  draw_observer_user_ = user;
+  draw_observer_.store(observer, std::memory_order_release);
 }
 
 bool CommandProcessor::ExecutePacketType3_DRAW_INDX(memory::RingBuffer* reader, uint32_t packet,

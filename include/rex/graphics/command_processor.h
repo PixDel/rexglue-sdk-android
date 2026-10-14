@@ -111,6 +111,8 @@ class CommandProcessor {
     occlusion_query_resolver_user_ = user;
     occlusion_query_resolver_.store(resolver, std::memory_order_release);
   }
+  // See system::IGraphicsSystem::GetGammaRamp. From any thread.
+  void GetGammaRamp(system::GammaRamp& ramp);
   bool host_rendering() const { return host_rendering_.load(std::memory_order_relaxed); }
 
   virtual bool Initialize();
@@ -388,6 +390,9 @@ class CommandProcessor {
   // primary buffer: asked on every register write, the logger calls were ~3 % of the command
   // thread's time in Spyro's Adventure.
   bool log_unknown_register_writes_ = false;
+  // Guards the two ramps' entries against GetGammaRamp on other threads; the version counts the writes.
+  std::mutex gamma_ramp_mutex_;
+  uint64_t gamma_ramp_version_ = 0;
 };
 
 }  // namespace rex::graphics

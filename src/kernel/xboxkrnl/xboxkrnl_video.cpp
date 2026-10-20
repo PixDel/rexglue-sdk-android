@@ -652,6 +652,9 @@ void VdSwap_entry(mapped_void buffer_ptr,      // ptr into primary ringbuffer
     dwords[i] = xenos::MakePacketType2();
   }
 
+  if (auto* graphics_system = REX_KERNEL_STATE()->emulator()->graphics_system()) {
+    graphics_system->NoteSwapIssued();
+  }
   // See the frame_rate_limit comment near the top of this file: this reproduces the implicit
   // vblank-wait real Present() had, since nothing else in the guest's synchronous
   // Update+Render+Present loop otherwise waits on real time or vblank.

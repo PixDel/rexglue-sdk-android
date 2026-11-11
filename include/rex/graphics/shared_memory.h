@@ -151,6 +151,8 @@ class SharedMemory {
   uint32_t page_size_log2_;
 
   bool EnsureHostGpuMemoryAllocated(uint32_t start, uint32_t length);
+  // Whether every page of the ranges is valid, read without the global lock (RequestRanges' fast path).
+  bool RangesValid(const std::pair<uint32_t, uint32_t>* ranges, size_t count) const;
   uint32_t host_gpu_memory_sparse_granularity_log2_ = UINT32_MAX;
   std::vector<uint64_t> host_gpu_memory_sparse_allocated_;
   uint32_t host_gpu_memory_sparse_allocations_ = 0;

@@ -545,6 +545,36 @@ void CommandProcessor::WriteRegister(uint32_t index, uint32_t value) {
     return;
   }
 
+  {
+    static const uint32_t debug_reg = [] {
+      const char* e = std::getenv("NXR_DEBUG_REG");
+      return e ? uint32_t(std::strtoul(e, nullptr, 16)) : 0u;
+    }();
+    static const char* want = std::getenv("NXR_DEBUG_VAL");
+    static int logged = 0;
+    static const auto debug_start = std::chrono::steady_clock::now();
+    static const double debug_after = [] {
+      const char* e = std::getenv("NXR_DEBUG_AFTER_S");
+      return e ? std::atof(e) : 0.0;
+    }();
+    static const long long debug_swap = [] {
+      const char* e = std::getenv("NXR_DEBUG_SWAP");
+      return e ? std::atoll(e) : -1ll;
+    }();
+    long long swap_now = (long long)swaps_executed_.load(std::memory_order_relaxed);
+    if (debug_reg && index == debug_reg && logged < 400000 &&
+        (debug_swap < 0 || (swap_now >= debug_swap - 3 && swap_now <= debug_swap + 3)) &&
+        std::chrono::duration<double>(std::chrono::steady_clock::now() - debug_start).count() >= debug_after &&
+        (!want || value == uint32_t(std::strtoul(want, nullptr, 16)))) {
+      ++logged;
+      static FILE* debug_file = std::fopen("nxr_regdebug.txt", "w");
+      if (debug_file) {
+        std::fprintf(debug_file, "%04X %08X %08X %08X %08X %llu\x0a", index, value, regs.values[index], debug_packet_,
+                     debug_packet_address_, (unsigned long long)swaps_executed_.load());
+        std::fflush(debug_file);
+      }
+    }
+  }
   // Volatile for the WAIT_REG_MEM loop.
   const_cast<volatile uint32_t&>(regs.values[index]) = value;
   // GetRegisterInfo is a switch over every known register; ask it only when its debug line would
@@ -875,6 +905,14 @@ bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
   if (packet == 0) {
     return true;
   }
+  {
+    static const bool debug = std::getenv("NXR_DEBUG_REG") != nullptr;
+    if (debug) {
+      size_t header = (reader->read_offset() + reader->capacity() - 4) % reader->capacity();
+      debug_packet_address_ = uint32_t(uintptr_t(reader->buffer()) + header - uintptr_t(memory_->physical_membase()));
+      debug_packet_ = packet;
+    }
+  }
 
   if (packet == 0xCDCDCDCD) {
     REXGPU_WARN("GPU packet is CDCDCDCD - probably read uninitialized memory!");
@@ -909,6 +947,27 @@ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, uint32_t p
 
   uint32_t base_index = (packet & 0x7FFF);
   uint32_t write_one_reg = (packet >> 15) & 0x1;
+  {
+    // Bring-up (NXR_DEBUG_REG=<reg hex>): where the GPU's writes of one register come from.
+    static const uint32_t debug_reg = [] {
+      const char* e = std::getenv("NXR_DEBUG_REG");
+      return e ? uint32_t(std::strtoul(e, nullptr, 16)) : 0u;
+    }();
+    static int logged = 0;
+    if (debug_reg && logged < 200 && debug_reg >= base_index &&
+        debug_reg < base_index + (write_one_reg ? 1 : count)) {
+      size_t offset = reader->read_offset();
+      size_t at = (offset + (write_one_reg ? 0 : (debug_reg - base_index) * 4)) % reader->capacity();
+      uint32_t value = rex::byte_swap(*reinterpret_cast<const uint32_t*>(reader->buffer() + at));
+      size_t header = (offset + reader->capacity() - 4) % reader->capacity();
+      uint32_t address = uint32_t(uintptr_t(reader->buffer()) + header - uintptr_t(memory_->physical_membase()));
+      static const char* want = std::getenv("NXR_DEBUG_VAL");
+      if (want && value != uint32_t(std::strtoul(want, nullptr, 16))) goto skip_debug;
+      ++logged;
+      REXGPU_INFO("debug reg {:04X} = {:08X} by type-0 packet at {:08X} (count {})", debug_reg, value, address, count);
+    }
+  skip_debug:;
+  }
   if (!write_one_reg) {
     // Consecutive registers: through WriteRegistersFromMem, which the backends copy at once when
     // the range is all shader constants (and write one by one otherwise, as below).

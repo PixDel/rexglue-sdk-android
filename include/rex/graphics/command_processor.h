@@ -376,6 +376,7 @@ class CommandProcessor {
   void* occlusion_query_resolver_user_ = nullptr;
   void* draw_observer_user_ = nullptr;
   uint32_t observed_packet_address_ = 0;
+  uint32_t debug_packet_address_ = 0, debug_packet_ = 0;  // bring-up (NXR_DEBUG_REG)
 
   bool paused_ = false;
 

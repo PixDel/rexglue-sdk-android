@@ -1004,7 +1004,7 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
   uint32_t opcode = (packet >> 8) & 0x7F;
   uint32_t count = ((packet >> 16) & 0x3FFF) + 1;
   auto data_start_offset = reader->read_offset();
-  if (draw_observer_.load(std::memory_order_relaxed)) [[unlikely]] {
+  if (draw_observer_.load(std::memory_order_relaxed) || native_renderer_.load(std::memory_order_relaxed)) [[unlikely]] {
     size_t header_offset = (data_start_offset + reader->capacity() - sizeof(uint32_t)) % reader->capacity();
     observed_packet_address_ =
         uint32_t(uintptr_t(reader->buffer()) + header_offset - uintptr_t(memory_->physical_membase()));
@@ -1246,6 +1246,11 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
   // tenth of this thread's time in Kameo (sync_only_lean). The swap's count, observer and pacing below stay.
   if (host_rendering() || !REXCVAR_GET(sync_only_lean)) {
     IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+  }
+  if (!host_rendering()) {
+    if (const system::NativeRenderer* native = native_renderer_.load(std::memory_order_acquire)) {
+      if (native->swap) native->swap(native->user, frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+    }
   }
   uint64_t swaps_executed = swaps_executed_.fetch_add(1, std::memory_order_acq_rel) + 1;
   if (auto observer = swap_observer_.load(std::memory_order_acquire)) {
@@ -1720,6 +1725,31 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
             uint32_t(vgt_draw_initiator.major_mode), uint32_t(major_mode_explicit),
             uint32_t(vgt_output_path_cntl.path_select), uint32_t(vgt_hos_cntl.tess_mode),
             uint32_t(rb_modecontrol.edram_mode));
+      }
+    }
+  }
+
+  if (draw_succeeded && !host_rendering()) {
+    if (const system::NativeRenderer* native = native_renderer_.load(std::memory_order_acquire)) {
+      auto viz_query = register_file_->Get<reg::PA_SC_VIZ_QUERY>();
+      if (native->draw && !(viz_query.viz_query_ena && viz_query.kill_pix_post_hi_z)) {
+        LoadPendingShaders();
+        system::NativeDrawInfo info{};
+        info.registers = register_file_->values;
+        info.register_count = uint32_t(RegisterFile::kRegisterCount);
+        info.packet_address = observed_packet_address_;
+        info.copy = register_file_->Get<reg::RB_MODECONTROL>().edram_mode == xenos::EdramMode::kCopy;
+        if (const Shader* vs = active_vertex_shader_) {
+          info.vertex_ucode = vs->ucode_dwords();
+          info.vertex_ucode_dwords = uint32_t(vs->ucode_dword_count());
+          info.vertex_hash = vs->ucode_data_hash();
+        }
+        if (const Shader* ps = active_pixel_shader_) {
+          info.pixel_ucode = ps->ucode_dwords();
+          info.pixel_ucode_dwords = uint32_t(ps->ucode_dword_count());
+          info.pixel_hash = ps->ucode_data_hash();
+        }
+        native->draw(native->user, info);
       }
     }
   }

@@ -321,6 +321,15 @@ void GraphicsSystem::SetInterruptCallback(uint32_t callback, uint32_t user_data)
   REXGPU_INFO("SetInterruptCallback({:08X}, {:08X})", callback, user_data);
 }
 
+bool GraphicsSystem::SetNativeRenderer(const system::NativeRenderer* renderer) {
+  if (!command_processor_) {
+    return false;
+  }
+  command_processor_->SetNativeRenderer(renderer);
+  REXGPU_INFO("Native renderer {}", renderer ? "set" : "cleared");
+  return true;
+}
+
 bool GraphicsSystem::SetDrawObserver(system::GpuDrawObserver observer, void* user) {
   if (!command_processor_) {
     return false;

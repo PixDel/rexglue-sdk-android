@@ -103,6 +103,9 @@ class CommandProcessor {
 
   // See system::IGraphicsSystem::SetDrawObserver.
   void SetDrawObserver(system::GpuDrawObserver observer, void* user);
+  void SetNativeRenderer(const system::NativeRenderer* renderer) {
+    native_renderer_.store(renderer, std::memory_order_release);
+  }
 
   // See system::IGraphicsSystem::SetHostRendering.
   void SetHostRendering(bool enabled) { host_rendering_.store(enabled, std::memory_order_relaxed); }
@@ -356,6 +359,7 @@ class CommandProcessor {
   // Draw observer (SetDrawObserver), and the physical address of the type-3 packet being executed,
   // kept only while an observer is set.
   std::atomic<system::GpuDrawObserver> draw_observer_{nullptr};
+  std::atomic<const system::NativeRenderer*> native_renderer_{nullptr};
   // Off: packets run for synchronization only (SetHostRendering).
   std::atomic<bool> host_rendering_{true};
   // Passed before every signal to the guest (SetSignalGate).

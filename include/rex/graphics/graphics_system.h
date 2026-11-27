@@ -78,6 +78,7 @@ class GraphicsSystem : public system::IGraphicsSystem {
 
   void SetInterruptCallback(uint32_t callback, uint32_t user_data) override;
   bool SetDrawObserver(system::GpuDrawObserver observer, void* user) override;
+  bool SetNativeRenderer(const system::NativeRenderer* renderer) override;
   bool SetHostRendering(bool enabled) override;
   bool SetOcclusionQueryResolver(system::OcclusionQueryResolver resolver, void* user) override;
   bool SetSignalGate(system::GpuSignalGate gate, void* user) override;

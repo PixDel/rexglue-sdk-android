@@ -53,6 +53,28 @@ struct GpuDrawInfo {
 };
 using GpuDrawObserver = void (*)(void* user, const GpuDrawInfo& info);
 
+// A renderer that draws on the GPU thread from the command processor's own state (host rendering off): every draw
+// packet the command processor executes, with its register file as it stands (writable during the call, for
+// temporary overrides the callee restores), and every swap. Predication, command buffers the guest runs and
+// packets the guest writes itself are all in that state. The pointers are valid only during the call.
+struct NativeDrawInfo {
+  uint32_t* registers;
+  uint32_t register_count;
+  uint32_t packet_address;  // physical address of the draw packet's type-3 header
+  bool copy;                // RB_MODECONTROL is a copy (a resolve): no draw, the copy registers are set
+  const uint32_t* vertex_ucode;  // host endian, as the SDK's shaders keep it (null if none)
+  uint32_t vertex_ucode_dwords;
+  uint64_t vertex_hash;
+  const uint32_t* pixel_ucode;
+  uint32_t pixel_ucode_dwords;
+  uint64_t pixel_hash;
+};
+struct NativeRenderer {
+  void* user = nullptr;
+  void (*draw)(void* user, const NativeDrawInfo& info) = nullptr;
+  void (*swap)(void* user, uint32_t frontbuffer, uint32_t width, uint32_t height) = nullptr;
+};
+
 // Answers a guest occlusion query that ended (see IGraphicsSystem::SetOcclusionQueryResolver):
 // sample_count_address is the physical address of the query's sample counts. Returns true with the
 // number of samples that passed, at the guest's resolution, or false for the fake sample count.
@@ -150,6 +172,13 @@ class IGraphicsSystem {
   // command processor.
   virtual bool SetHostRendering(bool enabled) {
     (void)enabled;
+    return false;
+  }
+
+  // The renderer called for every draw and swap while host rendering is off (NativeRenderer); nullptr turns it
+  // off. Returns false if the system has no command processor.
+  virtual bool SetNativeRenderer(const NativeRenderer* renderer) {
+    (void)renderer;
     return false;
   }
 

@@ -429,6 +429,9 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
       shader_storage_shareable_root /
       fmt::format("{:08X}.{}.vk.xpso", title_id, edram_fragment_shader_interlock ? "fsi" : "fbo");
   pipeline_storage_file_ = rex::filesystem::OpenFile(pipeline_storage_file_path, "a+b");
+  // "a+" puts the read position at the end on Android (bionic), at the start on Windows: read from
+  // the start, or every run found no stored shaders and pipelines and compiled them all again.
+  if (pipeline_storage_file_) rex::filesystem::Seek(pipeline_storage_file_, 0, SEEK_SET);
   if (!pipeline_storage_file_) {
     REXGPU_ERROR(
         "Failed to open the Vulkan pipeline description storage file for "
@@ -512,6 +515,9 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
   auto shader_storage_file_path =
       shader_storage_shareable_root / fmt::format("{:08X}.xsh", title_id);
   shader_storage_file_ = rex::filesystem::OpenFile(shader_storage_file_path, "a+b");
+  // "a+" puts the read position at the end on Android (bionic), at the start on Windows: read from
+  // the start, or every run found no stored shaders and pipelines and compiled them all again.
+  if (shader_storage_file_) rex::filesystem::Seek(shader_storage_file_, 0, SEEK_SET);
   if (!shader_storage_file_) {
     REXGPU_ERROR(
         "Failed to open the guest shader storage file for writing, persistent "
@@ -573,6 +579,8 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
            shader_storage_file_);
   }
 
+  REXGPU_INFO("Vulkan storage: {} pipeline descriptions, {} shaders, {} translations needed",
+              pipeline_stored_descriptions.size(), shaders_.size(), shader_translations_needed.size());
   // Translate shader modifications needed for stored pipelines.
   for (const std::pair<uint64_t, uint64_t>& translation_needed : shader_translations_needed) {
     auto shader_it = shaders_.find(translation_needed.first);
@@ -630,6 +638,8 @@ void VulkanPipelineCache::InitializeShaderStorage(const std::filesystem::path& c
     pipeline_creations.push_back(creation_arguments);
   }
 
+  REXGPU_INFO("Vulkan storage: {} of {} stored pipelines can be created", pipeline_creations.size(),
+              pipeline_stored_descriptions.size());
   if (!pipeline_creations.empty()) {
     {
       std::lock_guard<std::mutex> lock(creation_request_lock_);

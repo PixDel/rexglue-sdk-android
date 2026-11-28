@@ -456,6 +456,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     return false;
   }
   uint32_t msaa_samples_x_log2 = uint32_t(msaa_samples >= xenos::MsaaSamples::k4X);
+  const xenos::MsaaSamples host_msaa_samples = HostMsaaSamples(msaa_samples);
   uint32_t pitch_pixels = rb_surface_info.surface_pitch;
   // surface_pitch 0 should be handled in disabling rasterization (hopefully
   // it's safe to assume that).
@@ -593,7 +594,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
         }
         RenderTargetKey rt_key = render_target->key();
         if (rt_key.pitch_tiles_at_32bpp != pitch_tiles_at_32bpp ||
-            rt_key.msaa_samples != msaa_samples) {
+            rt_key.msaa_samples != host_msaa_samples) {
           are_accumulated_render_targets_valid_ = false;
           break;
         }
@@ -688,7 +689,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     RenderTargetKey& rt_key = rt_keys[rt_bit_index];
     rt_key.base_tiles = rt_base;
     rt_key.pitch_tiles_at_32bpp = pitch_tiles_at_32bpp;
-    rt_key.msaa_samples = msaa_samples;
+    rt_key.msaa_samples = host_msaa_samples;
     rt_key.is_depth = rt_bit_index == 0;
     rt_key.resource_format = resource_formats[rt_bit_index];
     if (!interlock_barrier_only) {
@@ -910,8 +911,9 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
                                                       int32_t(cutout_height))) {
         last_update_transfer_cutout_.x_pixels = 0;
         last_update_transfer_cutout_.y_pixels = 0;
-        last_update_transfer_cutout_.width_pixels = cutout_width;
-        last_update_transfer_cutout_.height_pixels = cutout_height;
+        last_update_transfer_cutout_.width_pixels = cutout_width << SupersampleShiftX(msaa_samples);
+        last_update_transfer_cutout_.height_pixels = cutout_height
+                                                     << SupersampleShiftY(msaa_samples);
         last_update_transfer_cutout_bits_ = transfer_bits;
         ++transfer_cutout_draws_;
         if (transfer_cutout_draws_ == 1 || (transfer_cutout_draws_ & 0xFFF) == 0) {
@@ -991,7 +993,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
       } else {
         RenderTargetKey accumulated_rt_key = accumulated_rt->key();
         if (accumulated_rt_key.pitch_tiles_at_32bpp != pitch_tiles_at_32bpp ||
-            accumulated_rt_key.msaa_samples != msaa_samples) {
+            accumulated_rt_key.msaa_samples != host_msaa_samples) {
           // The previously bound render target is incompatible with the
           // current surface info.
           are_accumulated_render_targets_valid_ = false;
@@ -1335,12 +1337,22 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
                      depth_clear_start_tiles_wrapped - color_clear_start_tiles_wrapped);
   }
 
+  // In the host render targets' pixels from here on (the samples when supersampled).
+  {
+    const uint32_t ss_x = SupersampleShiftX(msaa_samples), ss_y = SupersampleShiftY(msaa_samples);
+    clear_rectangle.x_pixels <<= ss_x;
+    clear_rectangle.width_pixels <<= ss_x;
+    clear_rectangle.y_pixels <<= ss_y;
+    clear_rectangle.height_pixels <<= ss_y;
+  }
+  const xenos::MsaaSamples host_msaa_samples = HostMsaaSamples(msaa_samples);
+
   RenderTargetKey depth_render_target_key;
   RenderTarget* depth_render_target = nullptr;
   if (depth_clear_length_tiles) {
     depth_render_target_key.base_tiles = resolve_info.depth_original_base;
     depth_render_target_key.pitch_tiles_at_32bpp = pitch_tiles_at_32bpp;
-    depth_render_target_key.msaa_samples = msaa_samples;
+    depth_render_target_key.msaa_samples = host_msaa_samples;
     depth_render_target_key.is_depth = 1;
     depth_render_target_key.resource_format = resolve_info.depth_edram_info.format;
     depth_render_target = GetOrCreateRenderTarget(depth_render_target_key);
@@ -1355,7 +1367,7 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
   if (color_clear_length_tiles) {
     color_render_target_key.base_tiles = resolve_info.color_original_base;
     color_render_target_key.pitch_tiles_at_32bpp = pitch_tiles_at_32bpp;
-    color_render_target_key.msaa_samples = msaa_samples;
+    color_render_target_key.msaa_samples = host_msaa_samples;
     color_render_target_key.is_depth = 0;
     color_render_target_key.resource_format = uint32_t(GetColorResourceFormat(
         xenos::ColorRenderTargetFormat(resolve_info.color_edram_info.format)));

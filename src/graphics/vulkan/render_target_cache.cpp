@@ -62,6 +62,12 @@ REXCVAR_DEFINE_STRING(render_target_path_vulkan, "", "GPU/Vulkan",
 //     "always FB because the FSI path is much slower now).",
 //     "GPU");
 
+REXCVAR_DEFINE_BOOL(msaa_supersample, false, "GPU",
+                    "Host render targets: draw multisampled guest surfaces single-sampled at twice the "
+                    "resolution (the EDRAM's sample grid), so a game that views the same EDRAM with "
+                    "and without MSAA needs no copies between the two (Spyro's Adventure's lights: "
+                    "most of its render target copies)");
+
 REXCVAR_DEFINE_INT32(vulkan_transfer_log_frame, 0, "GPU/Vulkan",
                      "Debug: log every render target ownership transfer of this frame (swap count)");
 
@@ -218,6 +224,10 @@ bool VulkanRenderTargetCache::Initialize(uint32_t shared_memory_binding_count) {
     path_ = Path::kPixelShaderInterlock;
   } else {
     path_ = Path::kHostRenderTargets;
+  }
+  msaa_supersample_ = path_ == Path::kHostRenderTargets && REXCVAR_GET(msaa_supersample);
+  if (msaa_supersample_) {
+    REXGPU_INFO("VulkanRenderTargetCache: multisampled surfaces drawn supersampled");
   }
   // Fragment shader interlock is a feature implemented by pretty advanced GPUs,
   // closer to Direct3D 11 / OpenGL ES 3.2 level mainly, not Direct3D 10 /
@@ -1399,7 +1409,7 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
   RenderPassKey render_pass_key;
   // Needed even with the fragment shader interlock render backend for passing
   // the sample count to the pipeline cache.
-  render_pass_key.msaa_samples = rb_surface_info.msaa_samples;
+  render_pass_key.msaa_samples = HostMsaaSamples(rb_surface_info.msaa_samples);
 
   switch (GetPath()) {
     case Path::kHostRenderTargets: {

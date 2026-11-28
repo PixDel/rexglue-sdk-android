@@ -167,6 +167,23 @@ class RenderTargetCache {
     return draw_resolution_scale_x() > 1 || draw_resolution_scale_y() > 1;
   }
 
+  // msaa_supersample: host render targets keep guest multisampled surfaces as single-sampled
+  // images of the EDRAM's sample grid (a 4x MSAA surface as one twice as wide and tall, 2x as one
+  // twice as tall), which is how the EDRAM itself lays the samples out. A multisampled surface and a
+  // single-sampled one over the same EDRAM then are the same host render target, with no ownership
+  // transfers between them; the backend draws the multisampled one at twice the resolution.
+  bool msaa_supersample() const { return msaa_supersample_; }
+  xenos::MsaaSamples HostMsaaSamples(xenos::MsaaSamples guest) const {
+    return msaa_supersample_ ? xenos::MsaaSamples::k1X : guest;
+  }
+  // Log2 of the extra host scale of a draw into a surface with the guest's sample count.
+  uint32_t SupersampleShiftX(xenos::MsaaSamples guest) const {
+    return msaa_supersample_ ? uint32_t(guest >= xenos::MsaaSamples::k4X) : 0;
+  }
+  uint32_t SupersampleShiftY(xenos::MsaaSamples guest) const {
+    return msaa_supersample_ ? uint32_t(guest >= xenos::MsaaSamples::k2X) : 0;
+  }
+
   // Virtual (both the common code and the implementation may do something
   // here), don't call from destructors (does work not needed for shutdown
   // also).
@@ -578,6 +595,12 @@ class RenderTargetCache {
   uint32_t draw_resolution_scale_x_;
   uint32_t draw_resolution_scale_y_;
   const EdramLayout edram_layout_;
+
+ protected:
+  // Set by the backend (host render targets only) before any render target exists.
+  bool msaa_supersample_ = false;
+
+ private:
 
   DrawExtentEstimator draw_extent_estimator_;
 

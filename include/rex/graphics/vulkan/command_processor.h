@@ -484,6 +484,9 @@ class VulkanCommandProcessor : public CommandProcessor {
   bool EnsureSwapFxaaSourceImage(uint32_t width, uint32_t height);
   void DestroySwapFxaaSourceImage();
 
+  // msaa_supersample: the current draw's host scale on top of the resolution scale (twice for a
+  // multisampled surface along its axes with two samples).
+  void ApplySupersampleScale(uint32_t& scale_x, uint32_t& scale_y) const;
   void UpdateDynamicState(const draw_util::ViewportInfo& viewport_info, bool primitive_polygonal,
                           reg::RB_DEPTHCONTROL normalized_depth_control);
   void UpdateSystemConstantValues(

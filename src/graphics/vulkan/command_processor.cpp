@@ -3739,6 +3739,15 @@ Shader* VulkanCommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32
   return pipeline_cache_->LoadShader(shader_type, host_address, dword_count);
 }
 
+void VulkanCommandProcessor::ApplySupersampleScale(uint32_t& scale_x, uint32_t& scale_y) const {
+  if (!render_target_cache_ || !render_target_cache_->msaa_supersample()) {
+    return;
+  }
+  xenos::MsaaSamples msaa_samples = register_file_->Get<reg::RB_SURFACE_INFO>().msaa_samples;
+  scale_x <<= render_target_cache_->SupersampleShiftX(msaa_samples);
+  scale_y <<= render_target_cache_->SupersampleShiftY(msaa_samples);
+}
+
 bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
                                        IndexBufferInfo* index_buffer_info,
                                        bool major_mode_explicit) {
@@ -4060,6 +4069,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t 
       render_target_cache_->GetPath() == RenderTargetCache::Path::kHostRenderTargets;
   uint32_t draw_resolution_scale_x = texture_cache_->draw_resolution_scale_x();
   uint32_t draw_resolution_scale_y = texture_cache_->draw_resolution_scale_y();
+  ApplySupersampleScale(draw_resolution_scale_x, draw_resolution_scale_y);
 
   // Get dynamic rasterizer state.
   draw_util::ViewportInfo viewport_info;
@@ -5958,6 +5968,7 @@ void VulkanCommandProcessor::UpdateDynamicState(const draw_util::ViewportInfo& v
   const RegisterFile& regs = *register_file_;
   uint32_t draw_resolution_scale_x = texture_cache_ ? texture_cache_->draw_resolution_scale_x() : 1;
   uint32_t draw_resolution_scale_y = texture_cache_ ? texture_cache_->draw_resolution_scale_y() : 1;
+  ApplySupersampleScale(draw_resolution_scale_x, draw_resolution_scale_y);
 
   // Window parameters.
   // http://ftp.tku.edu.tw/NetBSD/NetBSD-current/xsrc/external/mit/xf86-video-ati/dist/src/r600_reg_auto_r6xx.h
@@ -6183,9 +6194,11 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
 
   bool edram_fragment_shader_interlock =
       render_target_cache_->GetPath() == RenderTargetCache::Path::kPixelShaderInterlock;
-  uint32_t draw_resolution_scale_x = texture_cache_->draw_resolution_scale_x();
-  uint32_t draw_resolution_scale_y = texture_cache_->draw_resolution_scale_y();
-
+  const uint32_t texture_scale_x = texture_cache_->draw_resolution_scale_x();
+  const uint32_t texture_scale_y = texture_cache_->draw_resolution_scale_y();
+  uint32_t draw_resolution_scale_x = texture_scale_x;
+  uint32_t draw_resolution_scale_y = texture_scale_y;
+  ApplySupersampleScale(draw_resolution_scale_x, draw_resolution_scale_y);
   // Get the color info register values for each render target. Also, for FSI,
   // exclude components that don't exist in the format from the write mask.
   // Don't exclude fully overlapping render targets, however - two render
@@ -6222,6 +6235,25 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   }
 
   bool dirty = false;
+  if (render_target_cache_->msaa_supersample()) {
+    // The shaders read the scales from here (SetDynamicResolutionScale).
+    const float texture_resolution_scale[4] = {float(texture_scale_x), float(texture_scale_y),
+                                               1.0f / float(texture_scale_x),
+                                               1.0f / float(texture_scale_y)};
+    const float pixel_position_scale_reciprocal[2] = {1.0f / float(draw_resolution_scale_x),
+                                                      1.0f / float(draw_resolution_scale_y)};
+    if (std::memcmp(system_constants_.texture_resolution_scale, texture_resolution_scale,
+                    sizeof(texture_resolution_scale)) ||
+        std::memcmp(system_constants_.pixel_position_scale_reciprocal,
+                    pixel_position_scale_reciprocal, sizeof(pixel_position_scale_reciprocal))) {
+      std::memcpy(system_constants_.texture_resolution_scale, texture_resolution_scale,
+                  sizeof(texture_resolution_scale));
+      std::memcpy(system_constants_.pixel_position_scale_reciprocal,
+                  pixel_position_scale_reciprocal, sizeof(pixel_position_scale_reciprocal));
+      dirty = true;
+    }
+  }
+
 
   // Flags.
   uint32_t flags = 0;
@@ -6294,8 +6326,8 @@ void VulkanCommandProcessor::UpdateSystemConstantValues(
   if (draw_util::IsPrimitiveLine(regs)) {
     flags |= SpirvShaderTranslator::kSysFlag_PrimitiveLine;
   }
-  // MSAA sample count.
-  flags |= uint32_t(rb_surface_info.msaa_samples)
+  // MSAA sample count (of the host render target).
+  flags |= uint32_t(render_target_cache_->HostMsaaSamples(rb_surface_info.msaa_samples))
            << SpirvShaderTranslator::kSysFlag_MsaaSamples_Shift;
   // Depth format.
   if (rb_depth_info.depth_format == xenos::DepthRenderTargetFormat::kD24FS8) {

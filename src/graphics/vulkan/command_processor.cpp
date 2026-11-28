@@ -67,7 +67,7 @@ REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 REXCVAR_DEFINE_INT32(vulkan_pass_profile_frame, 0, "GPU/Vulkan",
                      "Debug: from this frame (swap count) on, time every render pass on the GPU and "
-                     "log the totals per kind of pass (0 = off)");
+                     "log the totals per kind of pass (0 = off, -1 = from the next frame)");
 REXCVAR_DEFINE_INT32(vulkan_pass_profile_frames, 30, "GPU/Vulkan",
                      "Debug: how many frames vulkan_pass_profile_frame times");
 
@@ -2514,7 +2514,12 @@ void VulkanCommandProcessor::UpdatePassProfile() {
     }
     profile.marks.clear();
   }
-  const int32_t first = REXCVAR_GET(vulkan_pass_profile_frame);
+  int32_t first = REXCVAR_GET(vulkan_pass_profile_frame);
+  if (first < 0) {
+    // -1: from the next frame on (a test route sets it when it has reached the scene).
+    first = int32_t(g_gpu_frame + 1);
+    rex::cvar::SetFlagByName("vulkan_pass_profile_frame", std::to_string(first));
+  }
   if (first <= 0) return;
   const uint64_t end = uint64_t(first) + uint64_t(std::max(1, REXCVAR_GET(vulkan_pass_profile_frames)));
   if (g_gpu_frame == end) {

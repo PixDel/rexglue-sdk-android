@@ -14,6 +14,9 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 #include <signal.h>
 
 #include <atomic>
+#include <vector>
+#include <mutex>
+#include <algorithm>
 #include <array>
 #include <cerrno>
 #include <cstddef>
@@ -75,8 +78,19 @@ namespace rex::thread {
 // android_off_prime_threads on every other core.
 REXCVAR_DEFINE_STRING(android_prime_core_threads, "Game Master", "Kernel",
                       "Android: comma-separated thread name prefixes to run on the fastest core");
-REXCVAR_DEFINE_STRING(android_off_prime_threads, "JQ Worker", "Kernel",
+REXCVAR_DEFINE_STRING(android_off_prime_threads, "", "Kernel",
                       "Android: comma-separated thread name prefixes to keep off the fastest core");
+// The main thread waits for the job worker every frame (its top "function" is that wait), and the
+// GPU thread feeds the frame the main thread just built: both belong on the big cores, not on the
+// efficiency cores the scheduler gives a thread that looks lightly loaded.
+REXCVAR_DEFINE_STRING(android_big_core_threads, "JQ Worker,GPU Commands", "Kernel",
+                      "Android: comma-separated thread name prefixes to run on the big cores "
+                      "(neither the fastest nor the slowest ones)");
+// Android's performance hint API (ADPF, API 33+): the main thread reports how long each frame's
+// work took against the frame time it has; the system raises the CPU clocks of the hinted threads
+// before a frame runs late instead of after its governor notices the load.
+REXCVAR_DEFINE_BOOL(android_performance_hint, true, "Kernel",
+                    "Android: report frame work times to the system (performance hint session)");
 
 namespace {
 bool NameMatches(const std::string& name, const std::string& list) {
@@ -116,6 +130,48 @@ uint64_t PrimeCoreMask() {
     return result;
   }();
   return mask;
+}
+
+// CPUs whose maximum frequency is the lowest of the device, when the device has at least three
+// frequencies (prime, big and little cores); 0 otherwise.
+uint64_t LittleCoreMask() {
+  static const uint64_t mask = [] {
+    uint64_t lowest_freq = ~uint64_t(0), result = 0;
+    int tiers = 0;
+    uint64_t seen[64];
+    for (int cpu = 0; cpu < 64; ++cpu) {
+      char path[96];
+      snprintf(path, sizeof(path), "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", cpu);
+      FILE* f = fopen(path, "r");
+      if (!f) continue;
+      unsigned long long freq = 0;
+      if (fscanf(f, "%llu", &freq) == 1) {
+        bool known = false;
+        for (int i = 0; i < tiers; ++i) known |= seen[i] == freq;
+        if (!known && tiers < 64) seen[tiers++] = freq;
+        if (freq < lowest_freq) {
+          lowest_freq = freq;
+          result = 0;
+        }
+        if (freq == lowest_freq) result |= uint64_t(1) << cpu;
+      }
+      fclose(f);
+    }
+    return tiers >= 3 ? result : 0;
+  }();
+  return mask;
+}
+
+// Thread ids for the performance hint session: the threads placed on the prime and big cores.
+std::mutex hint_tids_mutex;
+std::vector<int32_t> hint_tids;
+std::atomic<bool> hint_tids_changed{false};
+
+void AddHintThread(int32_t tid) {
+  std::lock_guard<std::mutex> lock(hint_tids_mutex);
+  if (std::find(hint_tids.begin(), hint_tids.end(), tid) != hint_tids.end()) return;
+  hint_tids.push_back(tid);
+  hint_tids_changed = true;
 }
 
 }  // namespace
@@ -254,6 +310,82 @@ void PreciseSleep(std::chrono::nanoseconds duration) {
   ts.tv_nsec = long(duration.count() % 1000000000);
   while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {
   }
+}
+
+#if REX_PLATFORM_ANDROID
+namespace {
+struct APerformanceHintManager;
+struct APerformanceHintSession;
+struct PerformanceHintApi {
+  APerformanceHintManager* (*getManager)() = nullptr;
+  APerformanceHintSession* (*createSession)(APerformanceHintManager*, const int32_t*, size_t,
+                                            int64_t) = nullptr;
+  int (*updateTargetWorkDuration)(APerformanceHintSession*, int64_t) = nullptr;
+  int (*reportActualWorkDuration)(APerformanceHintSession*, int64_t) = nullptr;
+  void (*closeSession)(APerformanceHintSession*) = nullptr;
+  int (*setThreads)(APerformanceHintSession*, const pid_t*, size_t) = nullptr;  // API 34
+  bool Load() {
+    void* lib = dlopen("libandroid.so", RTLD_NOW);
+    if (!lib) return false;
+    getManager = reinterpret_cast<decltype(getManager)>(dlsym(lib, "APerformanceHint_getManager"));
+    createSession =
+        reinterpret_cast<decltype(createSession)>(dlsym(lib, "APerformanceHint_createSession"));
+    updateTargetWorkDuration = reinterpret_cast<decltype(updateTargetWorkDuration)>(
+        dlsym(lib, "APerformanceHint_updateTargetWorkDuration"));
+    reportActualWorkDuration = reinterpret_cast<decltype(reportActualWorkDuration)>(
+        dlsym(lib, "APerformanceHint_reportActualWorkDuration"));
+    closeSession =
+        reinterpret_cast<decltype(closeSession)>(dlsym(lib, "APerformanceHint_closeSession"));
+    setThreads = reinterpret_cast<decltype(setThreads)>(dlsym(lib, "APerformanceHint_setThreads"));
+    return getManager && createSession && updateTargetWorkDuration && reportActualWorkDuration &&
+           closeSession;
+  }
+};
+}  // namespace
+#endif
+
+void ReportFrameWork(std::chrono::nanoseconds work, std::chrono::nanoseconds target) {
+#if REX_PLATFORM_ANDROID
+  // Only ever called from one thread (the guest's frame thread in VdSwap).
+  static PerformanceHintApi api;
+  static bool usable = REXCVAR_GET(android_performance_hint) && api.Load();
+  static APerformanceHintManager* manager = usable ? api.getManager() : nullptr;
+  static APerformanceHintSession* session = nullptr;
+  static int64_t session_target = 0;
+  static bool failed = false;
+  if (!manager || failed) return;
+  AddHintThread(int32_t(gettid()));
+  if (!session || hint_tids_changed.exchange(false)) {
+    std::vector<int32_t> tids;
+    {
+      std::lock_guard<std::mutex> lock(hint_tids_mutex);
+      tids = hint_tids;
+    }
+    if (session && api.setThreads &&
+        api.setThreads(session, reinterpret_cast<const pid_t*>(tids.data()), tids.size()) == 0) {
+      REXLOG_INFO("Performance hint session: {} threads", tids.size());
+    } else {
+      if (session) api.closeSession(session);
+      session_target = std::max<int64_t>(target.count(), 1000000);
+      session = api.createSession(manager, tids.data(), tids.size(), session_target);
+      if (!session) {
+        REXLOG_WARN("Performance hint session could not be created ({} threads)", tids.size());
+        failed = true;
+        return;
+      }
+      REXLOG_INFO("Performance hint session: {} threads, target {:.2f} ms", tids.size(),
+                  session_target / 1e6);
+    }
+  }
+  if (target.count() > 0 && target.count() != session_target) {
+    session_target = target.count();
+    api.updateTargetWorkDuration(session, session_target);
+  }
+  api.reportActualWorkDuration(session, std::max<int64_t>(work.count(), 1000));
+#else
+  (void)work;
+  (void)target;
+#endif
 }
 
 void SyncMemory() {
@@ -860,6 +992,13 @@ class PosixCondition<Thread> : public PosixConditionBase {
   uint32_t system_id() const { return static_cast<uint32_t>(pthread_mach_thread_np(thread_)); }
 #else
   uint32_t system_id() const { return static_cast<uint32_t>(thread_); }
+#endif
+
+#if REX_PLATFORM_ANDROID
+  pid_t tid() {
+    WaitStarted();
+    return pthread_gettid_np(thread_);
+  }
 #endif
 
   uint64_t affinity_mask() {
@@ -1488,14 +1627,20 @@ class PosixThread : public PosixConditionHandle<Thread> {
     const uint64_t all = cpu_count >= 64 ? ~uint64_t(0) : (uint64_t(1) << cpu_count) - 1;
     if (prime == all) return;  // all cores alike: nothing to separate
     uint64_t mask = 0;
+    bool hinted = true;
     if (NameMatches(name, REXCVAR_GET(android_prime_core_threads))) {
       mask = prime;
+    } else if (NameMatches(name, REXCVAR_GET(android_big_core_threads))) {
+      mask = all & ~prime & ~LittleCoreMask();
+      if (!mask) mask = all & ~prime;
     } else if (NameMatches(name, REXCVAR_GET(android_off_prime_threads))) {
       mask = all & ~prime;
+      hinted = false;
     }
     if (mask) {
       handle_.set_affinity_mask(mask);
       REXLOG_INFO("Thread '{}' placed on CPU mask 0x{:X}", name, mask);
+      if (hinted) AddHintThread(int32_t(handle_.tid()));
     }
   }
 #endif

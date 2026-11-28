@@ -89,6 +89,8 @@ void MaybeYield() {
   MemoryBarrier();
 }
 
+void ReportFrameWork(std::chrono::nanoseconds, std::chrono::nanoseconds) {}
+
 void PreciseSleep(std::chrono::nanoseconds duration) {
   struct Timer {
     HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,

@@ -35,6 +35,7 @@
 #include <rex/system/export_resolver.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xtypes.h>
+#include <rex/thread.h>
 #include <rex/ui/flags.h>
 
 #include <rex/platform.h>
@@ -132,7 +133,14 @@ void WarnNoGpuEmulation(const char* export_name, std::atomic<bool>& warned) {
 // (measured), which showed up as uneven frame times -- visible as brightness flicker on VRR OLED
 // panels at a 60 FPS cap. Same approach frame limiters like RivaTuner use.
 void PreciseSleepUntil(std::chrono::steady_clock::time_point deadline) {
+#if REX_PLATFORM_LINUX
+  // Guest threads run with a 1 ns timer slack (threading_posix.cpp): a sleep wakes within tens of
+  // microseconds, so a short spin is enough. Spinning a whole millisecond kept the main thread's
+  // (prime) core busy for nothing on Android.
+  constexpr auto kSpinMargin = std::chrono::microseconds(200);
+#else
   constexpr auto kSpinMargin = std::chrono::microseconds(1000);
+#endif
 #if REX_PLATFORM_WIN32
   // High-resolution waitable timer (Windows 10 1803+): wakes within ~0.5ms, unlike Sleep(), which
   // is bound to the system timer tick. Falls back to sleep_until if unavailable.
@@ -181,14 +189,20 @@ void ThrottleGuestTickRate() {
   // raises the guest tick rate, matching the host present cap.
   const double target_hz = frame_rate_limit_value > 0 ? double(frame_rate_limit_value) : 30.0;
   static std::optional<std::chrono::steady_clock::time_point> next_tick_time;
+  // When the previous call returned: the frame's work is the time since then (the wait excluded).
+  static std::chrono::steady_clock::time_point work_start;
   const auto tick_duration =
       std::chrono::duration_cast<std::chrono::steady_clock::duration>(
           std::chrono::duration<double>(1.0 / target_hz));
   const auto now = std::chrono::steady_clock::now();
+  struct WorkStartOnReturn {
+    ~WorkStartOnReturn() { work_start = std::chrono::steady_clock::now(); }
+  } work_start_on_return;
   if (!next_tick_time) {
     next_tick_time = now + tick_duration;
     return;
   }
+  rex::thread::ReportFrameWork(now - work_start, tick_duration);
   if (now < *next_tick_time) {
     PreciseSleepUntil(*next_tick_time);
     *next_tick_time += tick_duration;

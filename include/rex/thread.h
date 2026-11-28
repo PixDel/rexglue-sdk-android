@@ -112,6 +112,11 @@ void MaybeYield();
 // high-resolution waitable timer per thread, independent of timeBeginPeriod).
 void PreciseSleep(std::chrono::nanoseconds duration);
 
+// Reports how long the frame's work took (without the frame limiter's wait) against the frame time
+// it has. Android: feeds the system's performance hint session (ADPF); elsewhere a no-op. Called
+// once per guest frame from the guest's frame thread.
+void ReportFrameWork(std::chrono::nanoseconds work, std::chrono::nanoseconds target);
+
 // Memory barrier (request - may be ignored).
 void SyncMemory();
 

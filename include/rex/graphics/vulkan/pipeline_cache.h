@@ -429,6 +429,18 @@ class VulkanPipelineCache {
   std::deque<std::pair<uint64_t, VkPipeline>> deferred_destroy_pipelines_;
   std::mutex deferred_destroy_lock_;
 
+  // The driver's compiled pipelines, kept across runs in the shader storage directory
+  // (vulkan_pipeline_cache): without it every run compiled each pipeline again, on mobile drivers
+  // a hitch for every effect seen for the first time in the session.
+  void OpenVkPipelineCache(const std::filesystem::path& path);
+  void SaveVkPipelineCache();
+  void CloseVkPipelineCache();
+  VkPipelineCache vk_pipeline_cache_ = VK_NULL_HANDLE;
+  std::filesystem::path vk_pipeline_cache_path_;
+  std::atomic<uint32_t> vk_pipeline_cache_unsaved_{0};
+  std::chrono::steady_clock::time_point vk_pipeline_cache_saved_at_;
+  bool storage_write_save_vk_cache_ = false;  // under storage_write_request_lock_
+
   // Currently open shader storage path.
   std::filesystem::path shader_storage_cache_root_;
   uint32_t shader_storage_title_id_ = 0;

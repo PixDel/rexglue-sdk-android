@@ -14,6 +14,7 @@
 #include <rex/ui/window_sdl.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -37,6 +38,7 @@
 #include <rex/ui/surface_mac.h>
 #elif REX_PLATFORM_ANDROID
 #include <rex/ui/surface_android.h>
+#include <jni.h>
 #else
 #include <X11/Xlib-xcb.h>
 #include <rex/ui/surface_gnulinux.h>
@@ -130,10 +132,53 @@ WindowSDL::WindowSDL(WindowedAppContext& app_context, const std::string_view tit
                      uint32_t desired_logical_width, uint32_t desired_logical_height)
     : Window(app_context, title, desired_logical_width, desired_logical_height) {}
 
+#if REX_PLATFORM_ANDROID
+namespace {
+// The game's window (one on Android), for the SurfaceView callbacks below.
+std::atomic<WindowSDL*> g_android_window{nullptr};
+}  // namespace
+#endif
+
 WindowSDL::~WindowSDL() {
+#if REX_PLATFORM_ANDROID
+  WindowSDL* self = this;
+  g_android_window.compare_exchange_strong(self, nullptr);
+#endif
   EnterDestructor();
   DestroySDLWindow();
 }
+
+#if REX_PLATFORM_ANDROID
+void WindowSDL::AndroidSurfaceDestroyed() {
+  // On Java's thread while SDL's UI thread is paused (blocked in its event loop until the app
+  // resumes): waiting for the UI thread here would never end. The presenter's surface calls guard
+  // themselves against its paint thread.
+  REXLOG_INFO("Android: the window's surface goes away; the presenter lets go of it");
+  OnSurfaceChanged(false);
+}
+
+void WindowSDL::AndroidSurfaceCreated() {
+  app_context().CallInUIThread([this]() {
+    REXLOG_INFO("Android: a new window surface; the presenter attaches to it");
+    OnSurfaceChanged(true);
+    // A paint request made while the app was paused may never have been handled; with it still
+    // marked pending, every later request was dropped and the picture stayed black.
+    paint_pending_.store(false, std::memory_order_release);
+    OnPaint(true);
+    RequestPaint();
+  });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_de_pixdel_ssarecomp_SSAActivity_nativeSurfaceDestroyed(JNIEnv*,
+                                                                                            jclass) {
+  if (WindowSDL* window = g_android_window.load()) window->AndroidSurfaceDestroyed();
+}
+
+extern "C" JNIEXPORT void JNICALL Java_de_pixdel_ssarecomp_SSAActivity_nativeSurfaceCreated(JNIEnv*,
+                                                                                          jclass) {
+  if (WindowSDL* window = g_android_window.load()) window->AndroidSurfaceCreated();
+}
+#endif
 
 bool WindowSDL::OpenImpl() {
   // SDL window coordinates are physical pixels on Windows and X11. Cocoa
@@ -147,6 +192,9 @@ bool WindowSDL::OpenImpl() {
   int initial_height = int(SizeToPhysical(GetDesiredLogicalHeight()));
 #endif
   sdl_window_ = SDL_CreateWindow(GetTitle().c_str(), initial_width, initial_height, flags);
+#if REX_PLATFORM_ANDROID
+  if (sdl_window_) g_android_window = this;
+#endif
   if (!sdl_window_) {
     REXLOG_ERROR("SDL_CreateWindow failed: {}", SDL_GetError());
     return false;

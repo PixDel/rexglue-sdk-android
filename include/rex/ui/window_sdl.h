@@ -44,6 +44,15 @@ class WindowSDL final : public Window {
   void HandleDropEvent(SDL_Event& event);
   void HandlePaintEvent();
 
+#if REX_PLATFORM_ANDROID
+  // Android takes the window's surface away when the app goes to the background (minimized, the
+  // device closed) and gives a new one when it comes back; SDL does not tell the presenter. Called
+  // from the app's SurfaceView callbacks (Java's thread): before the surface goes, the presenter
+  // lets go of it; once the new one exists, it is attached again on the UI thread.
+  void AndroidSurfaceDestroyed();
+  void AndroidSurfaceCreated();
+#endif
+
  protected:
   uint32_t GetLatestDpiImpl() const override;
 

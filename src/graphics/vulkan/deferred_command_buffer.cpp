@@ -373,6 +373,7 @@ void DeferredCommandBuffer::CmdVkPipelineBarrier(
 }
 
 void DeferredCommandBuffer::CmdVkBeginRendering(const VkRenderingInfo* rendering_info) {
+  ++g_gpu_work_stats.render_passes;
   assert_null(rendering_info->pNext);
 
   size_t arguments_size =

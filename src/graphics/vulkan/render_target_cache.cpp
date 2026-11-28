@@ -62,6 +62,9 @@ REXCVAR_DEFINE_STRING(render_target_path_vulkan, "", "GPU/Vulkan",
 //     "always FB because the FSI path is much slower now).",
 //     "GPU");
 
+REXCVAR_DEFINE_INT32(vulkan_transfer_log_frame, 0, "GPU/Vulkan",
+                     "Debug: log every render target ownership transfer of this frame (swap count)");
+
 namespace rex::graphics::vulkan {
 
 // Generated with `xb buildshaders`.
@@ -4564,6 +4567,26 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
   DeferredCommandBuffer& command_buffer = command_processor_.deferred_command_buffer();
 
   bool resolve_clear_needed = render_target_resolve_clear_values && resolve_clear_rectangle;
+  {
+    auto& st = g_gpu_work_stats;
+    ++st.transfer_calls;
+    if (resolve_clear_needed) ++st.resolve_clears;
+    for (uint32_t i = 0; i < render_target_count; ++i) {
+      if (!render_targets[i]) continue;
+      for (const Transfer& t : render_target_transfers[i]) {
+        ++st.transfers;
+        st.transfer_tiles += t.end_tiles - t.start_tiles;
+        int32_t log_frame = REXCVAR_GET(vulkan_transfer_log_frame);
+        if (log_frame > 0 && g_gpu_frame == uint64_t(log_frame)) {
+          REXGPU_INFO("Transfer draw {}: tiles {}-{} into {} from {}{}{}", st.draws_at_log,
+                      t.start_tiles, t.end_tiles, render_targets[i]->key().GetDebugName(),
+                      t.source ? t.source->key().GetDebugName() : std::string("none"),
+                      t.host_depth_source ? " depth from " : "",
+                      t.host_depth_source ? t.host_depth_source->key().GetDebugName() : "");
+        }
+      }
+    }
+  }
   VkClearRect resolve_clear_rect;
   if (resolve_clear_needed) {
     // Assuming the rectangle is already clamped by the setup function from the

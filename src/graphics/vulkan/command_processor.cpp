@@ -2391,6 +2391,8 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
 void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                        uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
+  ++g_gpu_frame;
+  g_gpu_work_stats.draws_at_log = 0;
   // As in D3D12CommandProcessor::IssueSwap: forget the requested vertex buffer ranges too, so
   // vertex data the CPU rewrote in place is uploaded again once per frame.
   InvalidateAllVertexBufferResidency();
@@ -3740,6 +3742,8 @@ Shader* VulkanCommandProcessor::LoadShader(xenos::ShaderType shader_type, uint32
 bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, uint32_t index_count,
                                        IndexBufferInfo* index_buffer_info,
                                        bool major_mode_explicit) {
+  ++g_gpu_work_stats.draws;
+  ++g_gpu_work_stats.draws_at_log;
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -4532,6 +4536,7 @@ bool VulkanCommandProcessor::IssueDraw_MemexportReadbackFastPath(uint32_t total_
 }
 
 bool VulkanCommandProcessor::IssueCopy() {
+  ++g_gpu_work_stats.copies;
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -5132,6 +5137,14 @@ void MaybeLogSubmissionStats() {
       st.submits / seconds, st.submit_ns / 1e6 / seconds, st.waits / seconds,
       st.wait_ns / 1e6 / seconds, st.polls / seconds, st.poll_ns / 1e6 / seconds,
       st.gpu_ns / 1e6 / seconds, st.gpu_samples / seconds);
+  auto& w = g_gpu_work_stats;
+  REXGPU_INFO(
+      "GPU work per second: {:.0f} draws, {:.0f} render passes, {:.0f} transfer calls, {:.0f} "
+      "transfers ({:.0f} tiles), {:.0f} resolve clears, {:.0f} copies",
+      w.draws / seconds, w.render_passes / seconds, w.transfer_calls / seconds,
+      w.transfers / seconds, w.transfer_tiles / seconds, w.resolve_clears / seconds,
+      w.copies / seconds);
+  w = GpuWorkStats();
   st = SubmissionStats();
   st.last_log = now;
 }

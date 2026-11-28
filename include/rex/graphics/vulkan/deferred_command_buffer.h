@@ -1,4 +1,5 @@
 #pragma once
+#include <rex/graphics/vulkan/gpu_stats.h>
 /**
  ******************************************************************************
  * Xenia : Xbox 360 Emulator Research Project                                 *
@@ -35,6 +36,7 @@ class DeferredCommandBuffer {
   void CmdVkBeginRenderPass(const VkRenderPassBeginInfo* render_pass_begin,
                             VkSubpassContents contents) {
     assert_null(render_pass_begin->pNext);
+    ++g_gpu_work_stats.render_passes;
     size_t arguments_size = sizeof(ArgsVkBeginRenderPass);
     uint32_t clear_value_count = render_pass_begin->clearValueCount;
     size_t clear_values_offset = 0;

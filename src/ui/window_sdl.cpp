@@ -238,6 +238,13 @@ void* WindowSDL::GetNativeWindowHandle() const {
   }
   return SDL_GetPointerProperty(SDL_GetWindowProperties(sdl_window_),
                                 SDL_PROP_WINDOW_WIN32_HWND_POINTER, nullptr);
+#elif REX_PLATFORM_ANDROID
+  // The ANativeWindow: a renderer of its own (NativeXRenderer) creates its swap chain on it.
+  if (!sdl_window_) {
+    return nullptr;
+  }
+  return SDL_GetPointerProperty(SDL_GetWindowProperties(sdl_window_),
+                                SDL_PROP_WINDOW_ANDROID_WINDOW_POINTER, nullptr);
 #else
   return nullptr;
 #endif

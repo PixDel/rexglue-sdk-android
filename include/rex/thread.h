@@ -108,6 +108,10 @@ void set_current_thread_name(const std::string_view name);
 // Yields the current thread to the scheduler. Maybe.
 void MaybeYield();
 
+// Sleeps for about the given time with sub-millisecond precision and without spinning (Windows: a
+// high-resolution waitable timer per thread, independent of timeBeginPeriod).
+void PreciseSleep(std::chrono::nanoseconds duration);
+
 // Memory barrier (request - may be ignored).
 void SyncMemory();
 

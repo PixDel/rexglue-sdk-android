@@ -1,4 +1,4 @@
-/**
+﻿/**
  * @file        core/threading_win.cpp
  * @brief       Windows platform threading implementations
  *
@@ -87,6 +87,26 @@ void set_current_thread_name(const std::string_view name) {
 void MaybeYield() {
   SwitchToThread();
   MemoryBarrier();
+}
+
+void PreciseSleep(std::chrono::nanoseconds duration) {
+  struct Timer {
+    HANDLE handle = CreateWaitableTimerExW(nullptr, nullptr, CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                                           TIMER_ALL_ACCESS);
+    ~Timer() {
+      if (handle) CloseHandle(handle);
+    }
+  };
+  thread_local Timer timer;
+  if (timer.handle) {
+    LARGE_INTEGER due;
+    due.QuadPart = -std::max<LONGLONG>(1, LONGLONG(duration.count() / 100));  // relative, 100 ns
+    if (SetWaitableTimerEx(timer.handle, &due, 0, nullptr, nullptr, nullptr, 0) &&
+        WaitForSingleObject(timer.handle, INFINITE) == WAIT_OBJECT_0) {
+      return;
+    }
+  }
+  ::Sleep(DWORD(std::max<int64_t>(1, duration.count() / 1000000)));
 }
 
 void SyncMemory() {

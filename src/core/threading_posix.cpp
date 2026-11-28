@@ -248,6 +248,14 @@ void MaybeYield() {
   __sync_synchronize();
 }
 
+void PreciseSleep(std::chrono::nanoseconds duration) {
+  timespec ts;
+  ts.tv_sec = time_t(duration.count() / 1000000000);
+  ts.tv_nsec = long(duration.count() % 1000000000);
+  while (nanosleep(&ts, &ts) == -1 && errno == EINTR) {
+  }
+}
+
 void SyncMemory() {
   __sync_synchronize();
 }

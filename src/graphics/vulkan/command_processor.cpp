@@ -41,6 +41,8 @@
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/vulkan/command_processor.h>
+#include <cstdio>
+#include <unordered_map>
 #include <rex/graphics/vulkan/pipeline_cache.h>
 #include <rex/graphics/vulkan/render_target_cache.h>
 #include <rex/graphics/vulkan/shader.h>
@@ -63,6 +65,11 @@ REXCVAR_DECLARE(std::string, resolution);
 REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
                     "Read render-to-texture results on the CPU")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(vulkan_pass_profile_frame, 0, "GPU/Vulkan",
+                     "Debug: from this frame (swap count) on, time every render pass on the GPU and "
+                     "log the totals per kind of pass (0 = off)");
+REXCVAR_DEFINE_INT32(vulkan_pass_profile_frames, 30, "GPU/Vulkan",
+                     "Debug: how many frames vulkan_pass_profile_frame times");
 
 REXCVAR_DEFINE_BOOL(vulkan_readback_memexport, false, "GPU/Vulkan",
                     "Read data written by memory export in shaders on the CPU")
@@ -2388,11 +2395,161 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
   gamma_ramp_pwl_current_frame_ = UINT32_MAX;
 }
 
+namespace {
+// vulkan_pass_profile_frame: totals over the profiled frames, per kind of pass.
+struct PassProfileTotals {
+  struct Entry {
+    double ns = 0;
+    uint64_t count = 0;
+    uint64_t draws = 0;
+    uint64_t dispatches = 0;
+    uint64_t transfers = 0;
+  };
+  std::unordered_map<std::string, Entry> entries;
+  double span_ns = 0, pass_ns = 0, gap_ns = 0;
+  uint32_t frames = 0;
+};
+PassProfileTotals g_pass_profile_totals;
+double g_pass_profile_period_ns = 1.0;
+
+void AddPassProfileFrame(const std::vector<uint64_t>& stamps) {
+  const auto& marks = g_pass_profile.marks;
+  PassProfileTotals& totals = g_pass_profile_totals;
+  if (marks.size() < 2 || stamps.size() != marks.size()) return;
+  const double period = g_pass_profile_period_ns;
+  // Busy span: first to last mark, minus the time between submissions.
+  double span = double(stamps.back() - stamps.front()) * period;
+  for (size_t i = 0; i + 1 < marks.size(); ++i) {
+    if (marks[i].begin == 3 && marks[i + 1].begin == 4 && stamps[i + 1] >= stamps[i]) {
+      span -= double(stamps[i + 1] - stamps[i]) * period;
+    }
+  }
+  totals.span_ns += span;
+  for (size_t i = 0; i + 1 < marks.size(); ++i) {
+    const GpuPassMark& a = marks[i];
+    const GpuPassMark& b = marks[i + 1];
+    if (stamps[i + 1] < stamps[i]) continue;
+    const double ns = double(stamps[i + 1] - stamps[i]) * period;
+    char key[96];
+    if (a.begin == 1 && b.begin == 0) {
+      if (a.colors == 0xFF) {
+        snprintf(key, sizeof(key), "%s %ux%u render pass", a.tag, a.width, a.height);
+      } else {
+        snprintf(key, sizeof(key), "%s %ux%u %uc%s", a.tag, a.width, a.height, a.colors,
+                 a.depth ? "+d" : "");
+      }
+      totals.pass_ns += ns;
+    } else if (a.begin == 3 && b.begin == 4) {
+      continue;  // the GPU between two submissions: idle, or the presenter's work
+    } else {
+      std::string what;
+      for (uint32_t k = 0; k < kGpuDispatchKindCount; ++k) {
+        if (b.dispatch_kinds[k] > a.dispatch_kinds[k]) {
+          if (!what.empty()) what += "+";
+          what += kGpuDispatchKindNames[k];
+        }
+      }
+      if (what.empty()) {
+        what = b.transfers > a.transfers ? "copies/clears"
+               : b.barriers > a.barriers ? "barriers only"
+                                         : "nothing recorded";
+      } else if (b.transfers > a.transfers) {
+        what += "+copies";
+      }
+      snprintf(key, sizeof(key), "between passes: %s", what.c_str());
+      totals.gap_ns += ns;
+    }
+    PassProfileTotals::Entry& entry = totals.entries[key];
+    entry.ns += ns;
+    entry.count += 1;
+    entry.draws += b.draws - a.draws;
+    entry.dispatches += b.dispatches - a.dispatches;
+    entry.transfers += b.transfers - a.transfers;
+  }
+  ++totals.frames;
+}
+
+void LogPassProfile() {
+  PassProfileTotals& totals = g_pass_profile_totals;
+  if (!totals.frames) return;
+  const double f = double(totals.frames);
+  REXGPU_INFO("Pass profile over {} frames: GPU busy {:.2f} ms/frame, in passes {:.2f}, between {:.2f}",
+              totals.frames, totals.span_ns / f / 1e6, totals.pass_ns / f / 1e6,
+              totals.gap_ns / f / 1e6);
+  std::vector<std::pair<std::string, PassProfileTotals::Entry>> sorted(totals.entries.begin(),
+                                                                       totals.entries.end());
+  std::sort(sorted.begin(), sorted.end(),
+            [](const auto& x, const auto& y) { return x.second.ns > y.second.ns; });
+  for (size_t i = 0; i < sorted.size() && i < 40; ++i) {
+    REXGPU_INFO("  {:7.3f} ms/frame {:6.1f}x {:7.1f} draws {:6.1f} dispatches {:6.1f} copies  {}",
+                sorted[i].second.ns / f / 1e6, double(sorted[i].second.count) / f,
+                double(sorted[i].second.draws) / f, double(sorted[i].second.dispatches) / f,
+                double(sorted[i].second.transfers) / f, sorted[i].first);
+  }
+  totals = PassProfileTotals();
+}
+}  // namespace
+
+void VulkanCommandProcessor::UpdatePassProfile() {
+  GpuPassProfile& profile = g_pass_profile;
+  const ui::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const ui::vulkan::VulkanDevice::Functions& dfn = vulkan_device->functions();
+  const VkDevice device = vulkan_device->device();
+  if (profile.recording) {
+    // The frame that just ended: one more mark, then wait for it and read its timestamps.
+    if (submission_open_) {
+      EndRenderPass();  // query resets are not allowed inside a render pass
+      deferred_command_buffer_.ProfileMark(2, 0, 0, 0, 0);
+    }
+    profile.recording = false;
+    if (AwaitAllQueueOperationsCompletion() && !profile.marks.empty()) {
+      std::vector<uint64_t> stamps(profile.marks.size());
+      if (dfn.vkGetQueryPoolResults(device, profile.pool, 0, uint32_t(stamps.size()),
+                                    stamps.size() * sizeof(uint64_t), stamps.data(),
+                                    sizeof(uint64_t),
+                                    VK_QUERY_RESULT_64_BIT) ==
+          VK_SUCCESS) {
+        AddPassProfileFrame(stamps);
+      }
+    }
+    profile.marks.clear();
+  }
+  const int32_t first = REXCVAR_GET(vulkan_pass_profile_frame);
+  if (first <= 0) return;
+  const uint64_t end = uint64_t(first) + uint64_t(std::max(1, REXCVAR_GET(vulkan_pass_profile_frames)));
+  if (g_gpu_frame == end) {
+    LogPassProfile();
+    return;
+  }
+  if (g_gpu_frame < uint64_t(first) || g_gpu_frame > end) return;
+  if (profile.pool == VK_NULL_HANDLE) {
+    VkQueryPoolCreateInfo pool_info = {};
+    pool_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    pool_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    pool_info.queryCount = 8192;
+    if (dfn.vkCreateQueryPool(device, &pool_info, nullptr, &profile.pool) != VK_SUCCESS) {
+      REXGPU_WARN("Pass profile: no timestamp query pool");
+      return;
+    }
+    profile.capacity = pool_info.queryCount;
+    VkPhysicalDeviceProperties props;
+    vulkan_device->vulkan_instance()->functions().vkGetPhysicalDeviceProperties(
+        vulkan_device->physical_device(), &props);
+    g_pass_profile_period_ns = props.limits.timestampPeriod;
+  }
+  profile.recording = true;
+  if (submission_open_) {
+    EndRenderPass();
+    deferred_command_buffer_.ProfileMark(2, 0, 0, 0, 0);
+  }
+}
+
 void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                                        uint32_t frontbuffer_height) {
   SCOPE_profile_cpu_f("gpu");
   ++g_gpu_frame;
   g_gpu_work_stats.draws_at_log = 0;
+  UpdatePassProfile();
   // As in D3D12CommandProcessor::IssueSwap: forget the requested vertex buffer ranges too, so
   // vertex data the CPU rewrote in place is uploaded again once per frame.
   InvalidateAllVertexBufferResidency();
@@ -2818,6 +2975,7 @@ void VulkanCommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontb
           BindExternalComputePipeline(swap_apply_gamma_compute_pipeline);
           uint32_t group_count_x = (guest_output_width + 15) / 16;
           uint32_t group_count_y = (guest_output_height + 7) / 8;
+          ProfileDispatchKind(kGpuDispatchSwap);
           deferred_command_buffer_.CmdVkDispatch(group_count_x, group_count_y, 1);
 
           if (use_fxaa) {
@@ -4792,6 +4950,7 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
     deferred_command_buffer_.CmdVkBindDescriptorSets(VK_PIPELINE_BIND_POINT_COMPUTE,
                                                      resolve_downscale_pipeline_layout_, 0, 1,
                                                      &descriptor_set, 0, nullptr);
+    ProfileDispatchKind(kGpuDispatchDownscale);
     deferred_command_buffer_.CmdVkDispatch(tile_count, 1, 1);
 
     VkBufferMemoryBarrier downscale_barrier = {};
@@ -5413,6 +5572,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     // the end of the submission (when async pipeline object creation requests
     // are fulfilled).
     deferred_command_buffer_.Reset();
+    deferred_command_buffer_.ProfileMark(4, 0, 0, 0, 0);
 
     // Reset cached state of the command buffer.
     dynamic_viewport_update_needed_ = true;
@@ -5680,6 +5840,7 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       dfn.vkCmdWriteTimestamp(command_buffer.buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
                               g_gpu_timer_pool, 2 * timer_slot);
     }
+    deferred_command_buffer_.ProfileMark(3, 0, 0, 0, 0);
     deferred_command_buffer_.Execute(command_buffer.buffer);
     if (time_gpu && g_gpu_timer_pool != VK_NULL_HANDLE) {
       dfn.vkCmdWriteTimestamp(command_buffer.buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,

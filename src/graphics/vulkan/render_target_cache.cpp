@@ -1302,6 +1302,7 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
                 sizeof(copy_shader_constants), &copy_shader_constants);
           }
           command_processor_.SubmitBarriers(true);
+          ProfileDispatchKind(kGpuDispatchResolveCopy);
           command_buffer.CmdVkDispatch(copy_group_count_x, copy_group_count_y, 1);
 
           // Invalidate textures and mark the range as scaled if needed.
@@ -1361,6 +1362,7 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
                                             VK_SHADER_STAGE_COMPUTE_BIT, 0,
                                             sizeof(depth_clear_constants), &depth_clear_constants);
           command_processor_.SubmitBarriers(true);
+          ProfileDispatchKind(kGpuDispatchResolveClear);
           command_buffer.CmdVkDispatch(clear_group_count.first, clear_group_count.second, 1);
         }
         if (clear_color) {
@@ -1381,6 +1383,7 @@ bool VulkanRenderTargetCache::Resolve(const memory::Memory& memory,
                 sizeof(color_clear_constants), &color_clear_constants);
           }
           command_processor_.SubmitBarriers(true);
+          ProfileDispatchKind(kGpuDispatchResolveClear);
           command_buffer.CmdVkDispatch(clear_group_count.first, clear_group_count.second, 1);
         }
         MarkEdramBufferModified();
@@ -4570,6 +4573,11 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
     const std::vector<Transfer>* render_target_transfers,
     const uint64_t* render_target_resolve_clear_values,
     const Transfer::Rectangle* resolve_clear_rectangle) {
+  struct ProfileTag {
+    const char* previous = g_pass_profile.tag;
+    ProfileTag() { g_pass_profile.tag = "transfer"; }
+    ~ProfileTag() { g_pass_profile.tag = previous; }
+  } profile_tag;
   assert_true(GetPath() == Path::kHostRenderTargets);
 
   const ui::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
@@ -4688,6 +4696,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
             uint32_t(offsetof(HostDepthStoreConstants, rectangle)),
             sizeof(host_depth_store_rectangle_constant), &host_depth_store_rectangle_constant);
         command_processor_.SubmitBarriers(true);
+        ProfileDispatchKind(kGpuDispatchDepthStore);
         command_buffer.CmdVkDispatch(group_count_x, group_count_y, 1);
         MarkEdramBufferModified();
       }
@@ -6175,6 +6184,7 @@ bool VulkanRenderTargetCache::DumpRenderTargets(uint32_t dump_base, uint32_t dum
                                           sizeof(last_offsets), &last_offsets);
       }
       command_processor_.SubmitBarriers(true);
+      ProfileDispatchKind(kGpuDispatchEdramDump);
       command_buffer.CmdVkDispatch(
           (draw_resolution_scale_x() *
                (xenos::kEdramTileWidthSamples >> uint32_t(rt_key.Is64bpp())) *

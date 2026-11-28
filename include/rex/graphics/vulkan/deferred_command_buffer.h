@@ -37,6 +37,8 @@ class DeferredCommandBuffer {
                             VkSubpassContents contents) {
     assert_null(render_pass_begin->pNext);
     ++g_gpu_work_stats.render_passes;
+    ProfileMark(1, render_pass_begin->renderArea.extent.width,
+                render_pass_begin->renderArea.extent.height, 0xFF, 0);
     size_t arguments_size = sizeof(ArgsVkBeginRenderPass);
     uint32_t clear_value_count = render_pass_begin->clearValueCount;
     size_t clear_values_offset = 0;
@@ -261,11 +263,35 @@ class DeferredCommandBuffer {
     args.query = query;
   }
 
-  void CmdVkEndRenderPass() { WriteCommand(Command::kVkEndRenderPass, 0); }
+  void CmdVkEndRenderPass() {
+    WriteCommand(Command::kVkEndRenderPass, 0);
+    ProfileMark(0, 0, 0, 0, 0);
+  }
+
+  // vulkan_pass_profile_frame: a timestamp (outside render passes) with what it marks.
+  void ProfileMark(uint8_t begin, uint32_t width, uint32_t height, uint8_t colors, uint8_t depth) {
+    GpuPassProfile& profile = g_pass_profile;
+    if (!profile.recording || profile.marks.size() >= profile.capacity) return;
+    const uint32_t slot = uint32_t(profile.marks.size());
+    CmdVkResetQueryPool(profile.pool, slot, 1);
+    auto& args = *reinterpret_cast<ArgsVkWriteTimestamp*>(
+        WriteCommand(Command::kVkWriteTimestamp, sizeof(ArgsVkWriteTimestamp)));
+    args.stage = VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    args.query_pool = profile.pool;
+    args.query = slot;
+    GpuPassMark mark = {slot, profile.tag, width, height, colors, depth, begin,
+                        g_gpu_work_stats.draws, g_gpu_work_stats.copies, profile.dispatches,
+                        profile.transfers, profile.barriers, {}};
+    std::memcpy(mark.dispatch_kinds, profile.dispatch_kinds, sizeof(mark.dispatch_kinds));
+    profile.marks.push_back(mark);
+  }
 
   // Dynamic rendering (VK_KHR_dynamic_rendering / Vulkan 1.3).
   void CmdVkBeginRendering(const VkRenderingInfo* rendering_info);
-  void CmdVkEndRendering() { WriteCommand(Command::kVkEndRendering, 0); }
+  void CmdVkEndRendering() {
+    WriteCommand(Command::kVkEndRendering, 0);
+    ProfileMark(0, 0, 0, 0, 0);
+  }
 
   void CmdVkResetQueryPool(VkQueryPool query_pool, uint32_t first_query, uint32_t query_count) {
     auto& args = *reinterpret_cast<ArgsVkResetQueryPool*>(
@@ -383,6 +409,7 @@ class DeferredCommandBuffer {
     kVkSetStencilReference,
     kVkSetStencilWriteMask,
     kVkSetViewport,
+    kVkWriteTimestamp,
   };
 
   struct CommandHeader {
@@ -518,6 +545,12 @@ class DeferredCommandBuffer {
   };
 
   struct ArgsVkEndQuery {
+    VkQueryPool query_pool;
+    uint32_t query;
+  };
+
+  struct ArgsVkWriteTimestamp {
+    VkPipelineStageFlagBits stage;
     VkQueryPool query_pool;
     uint32_t query;
   };

@@ -266,6 +266,11 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
             reinterpret_cast<const uint8_t*>(stream) + sizeof(ArgsVkPushConstants));
       } break;
 
+      case Command::kVkWriteTimestamp: {
+        auto& args = *reinterpret_cast<const ArgsVkWriteTimestamp*>(stream);
+        dfn.vkCmdWriteTimestamp(command_buffer, args.stage, args.query_pool, args.query);
+      } break;
+
       case Command::kVkResetQueryPool: {
         auto& args = *reinterpret_cast<const ArgsVkResetQueryPool*>(stream);
         dfn.vkCmdResetQueryPool(command_buffer, args.query_pool, args.first_query,
@@ -375,6 +380,9 @@ void DeferredCommandBuffer::CmdVkPipelineBarrier(
 void DeferredCommandBuffer::CmdVkBeginRendering(const VkRenderingInfo* rendering_info) {
   ++g_gpu_work_stats.render_passes;
   assert_null(rendering_info->pNext);
+  ProfileMark(1, rendering_info->renderArea.extent.width, rendering_info->renderArea.extent.height,
+              uint8_t(rendering_info->colorAttachmentCount),
+              uint8_t(rendering_info->pDepthAttachment != nullptr));
 
   size_t arguments_size =
       rex::align(sizeof(ArgsVkBeginRendering), alignof(VkRenderingAttachmentInfo));
@@ -422,6 +430,30 @@ void* DeferredCommandBuffer::WriteCommand(Command command, size_t arguments_size
   CommandHeader& header = *reinterpret_cast<CommandHeader*>(command_stream_.data() + offset);
   header.command = command;
   header.arguments_size_elements = uint32_t(arguments_size_elements);
+  struct ResetDispatchKind {
+    Command command;
+    ~ResetDispatchKind() {
+      if (command == Command::kVkDispatch) g_pass_profile.dispatch_kind = kGpuDispatchOther;
+    }
+  } reset_dispatch_kind{command};
+  if (g_pass_profile.recording) {
+    switch (command) {
+      case Command::kVkDispatch:
+        ++g_pass_profile.dispatches;
+        ++g_pass_profile.dispatch_kinds[g_pass_profile.dispatch_kind];
+        break;
+      case Command::kVkCopyBuffer:
+      case Command::kVkCopyBufferToImage:
+      case Command::kVkClearColorImage:
+        ++g_pass_profile.transfers;
+        break;
+      case Command::kVkPipelineBarrier:
+        ++g_pass_profile.barriers;
+        break;
+      default:
+        break;
+    }
+  }
   return command_stream_.data() + (offset + kCommandHeaderSizeElements);
 }
 

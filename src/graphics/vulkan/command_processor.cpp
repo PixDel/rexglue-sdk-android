@@ -65,6 +65,8 @@ REXCVAR_DECLARE(std::string, resolution);
 REXCVAR_DEFINE_BOOL(vulkan_readback_resolve, false, "GPU/Vulkan",
                     "Read render-to-texture results on the CPU")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_INT32(readback_resolve_dump_frame, 0, "GPU/Vulkan",
+                     "Debug: write the read back resolves of this frame (swap count) to resolve_<address>_<frame>.bin");
 REXCVAR_DEFINE_INT32(vulkan_pass_profile_frame, 0, "GPU/Vulkan",
                      "Debug: from this frame (swap count) on, time every render pass on the GPU and "
                      "log the totals per kind of pass (0 = off, -1 = from the next frame)");
@@ -5026,6 +5028,16 @@ bool VulkanCommandProcessor::IssueCopy_ReadbackResolvePath() {
     uint8_t* destination = memory_->TranslatePhysical(written_address);
     if (destination) {
       std::memcpy(destination, readback.mapped_data[read_index], written_length);
+      // Debug (readback_resolve_dump_frame): the read back bytes of that frame's resolves, as the guest's memory
+      // holds them (tiled, guest endian), to resolve_<address>_<frame>.bin in the working directory.
+      if (int32_t dump_frame = REXCVAR_GET(readback_resolve_dump_frame);
+          dump_frame > 0 && g_gpu_frame >= uint64_t(dump_frame) && g_gpu_frame < uint64_t(dump_frame) + 2) {
+        std::string name = fmt::format("resolve_{:08x}_{}.bin", written_address, g_gpu_frame);
+        if (FILE* f = std::fopen(name.c_str(), "wb")) {
+          std::fwrite(destination, 1, written_length, f);
+          std::fclose(f);
+        }
+      }
     }
   }
 

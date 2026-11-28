@@ -10,6 +10,8 @@
  */
 
 #include <rex/ui/windowed_app_context_sdl.h>
+#include <chrono>
+#include <map>
 
 #include <cstdlib>
 #include <string>
@@ -22,6 +24,8 @@
 #include <rex/platform.h>
 #include <rex/ui/flags.h>
 #include <rex/ui/window_sdl.h>
+
+REXCVAR_DEFINE_BOOL(ui_event_stats, false, "UI", "Debug: log the UI thread's events per type every 10 s");
 
 namespace rex::ui {
 
@@ -116,6 +120,20 @@ int SDLWindowedAppContext::RunMainMessageLoop() {
 }
 
 void SDLWindowedAppContext::ProcessEvent(SDL_Event& event) {
+  // Diagnostics (ui_event_stats): the events the UI thread handles, per type, every 10 s.
+  if (REXCVAR_GET(ui_event_stats)) {
+    static std::map<uint32_t, uint64_t> counts;
+    static auto last = std::chrono::steady_clock::now();
+    ++counts[event.type];
+    auto now = std::chrono::steady_clock::now();
+    if (now - last > std::chrono::seconds(10)) {
+      std::string text;
+      for (const auto& [type, count] : counts) text += fmt::format(" {:#x}:{}", type, count / 10);
+      REXLOG_INFO("UI events per second by type:{}", text);
+      counts.clear();
+      last = now;
+    }
+  }
   if (event.type == wakeup_event_type_) {
     ExecutePendingFunctionsFromUIThread();
     return;

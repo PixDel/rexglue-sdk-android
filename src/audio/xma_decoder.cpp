@@ -23,10 +23,23 @@
 #include <rex/system/xthread.h>
 
 extern "C" {
+#include "libavutil/cpu.h"
 #include "libavutil/log.h"
 }  // extern "C"
 
 REXCVAR_DEFINE_BOOL(ffmpeg_verbose, false, "Audio", "Verbose FFmpeg output (debug and above)");
+// Off on ARM64: FFmpeg's NEON routines (fft/mdct_neon.S as this build assembles them) decoded the games' XMA
+// wrong. On the Ayn Thor the title music lost nearly all of its 0.5-2 kHz and gained noise above 6 kHz: quiet,
+// crackling, metallic sound (2026-11-29). With the plain C routines the decoded samples match the PC's (the same
+// title music dumped with audio_dump_path: correlation 1.000, the difference at -78 dB; with NEON: -4 dB).
+#if defined(__aarch64__) || defined(_M_ARM64)
+#define REX_FFMPEG_SIMD_DEFAULT false
+#else
+#define REX_FFMPEG_SIMD_DEFAULT true
+#endif
+REXCVAR_DEFINE_BOOL(ffmpeg_simd, REX_FFMPEG_SIMD_DEFAULT, "Audio",
+                    "FFmpeg's SIMD routines (NEON, SSE) for the XMA decoding; off: its plain C ones (the default on "
+                    "ARM64, where the NEON ones decoded wrong)");
 
 // As with normal Microsoft, there are like twelve different ways to access
 // the audio APIs. Early games use XMA*() methods almost exclusively to touch
@@ -89,6 +102,10 @@ void av_log_callback(void* avcl, int level, const char* fmt, va_list va) {
 X_STATUS XmaDecoder::Setup(system::KernelState* kernel_state) {
   // Setup ffmpeg logging callback
   av_log_set_callback(av_log_callback);
+  if (!REXCVAR_GET(ffmpeg_simd)) {
+    av_force_cpu_flags(0);
+    REXAPU_INFO("XMA: FFmpeg without SIMD routines (ffmpeg_simd false)");
+  }
 
   // Register APU/XMA MMIO handlers
   // XMA registers are at 0x7FEA0000-0x7FEAFFFF

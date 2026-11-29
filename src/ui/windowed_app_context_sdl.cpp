@@ -108,6 +108,22 @@ void SDLWindowedAppContext::PlatformQuitFromUIThread() {
 }
 
 int SDLWindowedAppContext::RunMainMessageLoop() {
+#if REX_PLATFORM_ANDROID
+  // Android: SDL_WaitEvent's wait kept being woken without an event for this loop, and each wake polled every
+  // joystick: the UI thread used 85 % of a core (Ayn Thor, mostly clock_gettime under SDL_UpdateJoysticks,
+  // 2026-11-29), heat and frequency the game's threads did not get. The events are taken as they come, and the thread
+  // sleeps 1 ms when there are none.
+  while (!HasQuitFromUIThread()) {
+    SDL_Event event;
+    bool any = false;
+    while (!HasQuitFromUIThread() && SDL_PollEvent(&event)) {
+      any = true;
+      ProcessEvent(event);
+    }
+    if (!any) SDL_DelayNS(1000000);
+  }
+  return EXIT_SUCCESS;
+#endif
   while (!HasQuitFromUIThread()) {
     SDL_Event event;
     if (!SDL_WaitEvent(&event)) {

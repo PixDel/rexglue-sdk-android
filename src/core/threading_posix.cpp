@@ -695,7 +695,7 @@ class PosixConditionBase {
 
   // mutex_, taken over from a thread that ended while holding it (robust mutexes on Linux, as in Wait).
   std::unique_lock<std::mutex> LockMutex() {
-#if REX_PLATFORM_LINUX
+#if REX_PLATFORM_GNU_LINUX  // robust mutexes: not in Android's bionic
     auto native_mutex = static_cast<pthread_mutex_t*>(mutex_.native_handle());
     const int result = pthread_mutex_lock(native_mutex);
     if (result == EOWNERDEAD) {

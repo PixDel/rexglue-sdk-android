@@ -39,6 +39,7 @@ class SDLAudioDriver : public AudioDriver {
   rex::thread::Semaphore* semaphore_ = nullptr;
 
   SDL_AudioStream* sdl_stream_ = nullptr;
+  SDL_AudioDeviceID held_device_ = 0;  // Android: the output held open at the guest's rate
   bool sdl_initialized_ = false;
   uint8_t sdl_device_channels_ = 0;
   // The endpoint's buffer in sample frames (what one callback asks for), 0 if SDL didn't say, and

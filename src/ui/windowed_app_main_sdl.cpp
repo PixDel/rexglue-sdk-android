@@ -140,6 +140,10 @@ extern "C" __attribute__((visibility("default"))) int SDL_main(int argc, char* a
   }
   // Touches arrive as touch events (the touch controls, ImGui); no extra mouse clicks from them.
   SDL_SetHint(SDL_HINT_TOUCH_MOUSE_EVENTS, "0");
+  // Audio devices opened at 48 kHz, the games' rate: Android reports 44.1 kHz for its default output while the
+  // output runs at 48 kHz, so SDL resampled down and AudioFlinger up again with its plain resampler (dull, metallic
+  // sound on the Ayn Thor, 2026-11-29). Before anything opens a device (the audio driver, the portal's speaker).
+  SDL_SetHint(SDL_HINT_AUDIO_FREQUENCY, "48000");
   return RunWindowedApp(argc, argv);
 }
 

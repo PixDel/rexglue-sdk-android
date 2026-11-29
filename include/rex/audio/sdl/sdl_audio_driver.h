@@ -33,12 +33,14 @@ class SDLAudioDriver : public AudioDriver {
   void Shutdown();
 
  protected:
+  static bool SDLCALL AppStateWatch(void* userdata, SDL_Event* event);  // Android: pause in the background
   static void SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
                           int total_amount);
 
   rex::thread::Semaphore* semaphore_ = nullptr;
 
   SDL_AudioStream* sdl_stream_ = nullptr;
+  SDL_AudioDeviceID held_device_ = 0;  // Android: the output held open at the guest's rate
   bool sdl_initialized_ = false;
   uint8_t sdl_device_channels_ = 0;
   // The endpoint's buffer in sample frames (what one callback asks for), 0 if SDL didn't say, and

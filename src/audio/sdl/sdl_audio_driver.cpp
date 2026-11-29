@@ -24,6 +24,7 @@
 #include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/logging.h>
+#include <rex/platform.h>
 #include <rex/perf/counter.h>
 #include <SDL3/SDL.h>
 
@@ -81,6 +82,24 @@ SDLAudioDriver::~SDLAudioDriver() {
   assert_true(frames_unused_.empty());
 }
 
+#if REX_PLATFORM_ANDROID
+// Android: the sound pauses while the app is in the background (the home button, another app in front) and goes on
+// when it comes back. SDL pauses the game's loop there but not the audio device, and the title music kept playing
+// with the game minimized (Ayn Thor, 2026-11-29).
+bool SDLCALL SDLAudioDriver::AppStateWatch(void* userdata, SDL_Event* event) {
+  auto* driver = static_cast<SDLAudioDriver*>(userdata);
+  if (!driver->sdl_stream_) return true;
+  if (event->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+    SDL_PauseAudioStreamDevice(driver->sdl_stream_);
+    REXAPU_INFO("audio: paused, the app is in the background");
+  } else if (event->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+    SDL_ResumeAudioStreamDevice(driver->sdl_stream_);
+    REXAPU_INFO("audio: resumed, the app is in front again");
+  }
+  return true;
+}
+#endif
+
 bool SDLAudioDriver::Initialize() {
   // Set audio category for proper OS audio handling
   SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");
@@ -100,6 +119,25 @@ bool SDLAudioDriver::Initialize() {
   desired_spec.format = SDL_AUDIO_F32LE;
   desired_spec.channels = frame_channels_;
   sdl_device_channels_ = frame_channels_;
+#if REX_PLATFORM_ANDROID
+  // Android reports 44.1 kHz for its default output, so SDL opened the device at that rate and resampled the guest's
+  // 48 kHz down, and AudioFlinger resampled it up again to the output's real 48 kHz with its plain resampler for
+  // normal tracks: dull, metallic sound ("like a Super Nintendo", Ayn Thor, 2026-11-29; dumpsys media.audio_flinger:
+  // the output at 48000 Hz, our track at 44100). The device is opened at the guest's rate first; the stream below
+  // then plays on it unconverted.
+  {
+    const int guest_rate = int(frame_frequency_);
+    SDL_AudioSpec device_spec = {};
+    device_spec.freq = guest_rate;
+    device_spec.format = SDL_AUDIO_S16LE;
+    device_spec.channels = 2;
+    held_device_ = SDL_OpenAudioDevice(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &device_spec);
+    if (!held_device_) {
+      REXAPU_WARN("audio: the output could not be opened at {} Hz ({}); its own rate is used", guest_rate,
+                  SDL_GetError());
+    }
+  }
+#endif
   sdl_stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &desired_spec,
                                           SDLCallback, this);
   if (!sdl_stream_) {
@@ -167,6 +205,9 @@ bool SDLAudioDriver::Initialize() {
               static_cast<uint32_t>(obtained_spec.format), device_sample_frames_,
               static_cast<int>(sdl_device_channels_));
 
+#if REX_PLATFORM_ANDROID
+  SDL_AddEventWatch(AppStateWatch, this);
+#endif
   if (!SDL_ResumeAudioDevice(sdl_device)) {
     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
     return false;
@@ -209,9 +250,16 @@ uint32_t SDLAudioDriver::wanted_queued_frames() const {
 }
 
 void SDLAudioDriver::Shutdown() {
+#if REX_PLATFORM_ANDROID
+  SDL_RemoveEventWatch(AppStateWatch, this);
+#endif
   if (sdl_stream_) {
     SDL_DestroyAudioStream(sdl_stream_);
     sdl_stream_ = nullptr;
+  }
+  if (held_device_) {
+    SDL_CloseAudioDevice(held_device_);
+    held_device_ = 0;
   }
   if (sdl_initialized_) {
     SDL_QuitSubSystem(SDL_INIT_AUDIO);

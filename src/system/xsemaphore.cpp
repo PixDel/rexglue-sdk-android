@@ -38,7 +38,9 @@ bool XSemaphore::InitializeNative(void* native_ptr, X_DISPATCH_HEADER* header) {
   return !!semaphore_;
 }
 
+void NoteObjectSet(uint32_t handle);  // xobject.cpp (guest_wait_log_ms)
 bool XSemaphore::ReleaseSemaphore(int32_t release_count, int32_t* out_previous_count) {
+  NoteObjectSet(handle());
   int32_t previous_count = 0;
   bool success = semaphore_->Release(release_count, &previous_count);
   if (out_previous_count) {

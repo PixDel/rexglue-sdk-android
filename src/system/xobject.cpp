@@ -34,12 +34,44 @@
 #include <rex/system/xsemaphore.h>
 #include <rex/system/xsymboliclink.h>
 #include <rex/system/xthread.h>
+#include <atomic>
+#include <cstring>
 
 
 REXCVAR_DEFINE_BOOL(guest_wait_stats, false, "Kernel",
                     "Log guest waits and sleeps per thread every 2 seconds");
 
+REXCVAR_DEFINE_INT32(guest_wait_log_ms, 0, "Kernel",
+                     "Debug: log the main guest thread's (JQ Worker 0) waits longer than this (ms), with "
+                     "the object and who set it last");
+
 namespace rex::system {
+// guest_wait_log_ms: the handle of the object the main thread last waited on long, and who set it.
+std::atomic<uint32_t> g_long_wait_handle{0};
+std::atomic<uint32_t> g_long_wait_sets{0};
+void NoteObjectSet(uint32_t handle) {
+  if (!REXCVAR_GET(guest_wait_log_ms) || handle != g_long_wait_handle.load(std::memory_order_relaxed)) return;
+  if (g_long_wait_sets.fetch_add(1) >= 400) return;
+  char thread_name[32] = {};
+#ifndef _WIN32
+  pthread_getname_np(pthread_self(), thread_name, sizeof(thread_name));
+#endif
+  REXLOG_INFO("Long wait: object {:08X} set by '{}'", handle, thread_name);
+}
+void LogLongWait(XObject* object, uint64_t taken_ns, int64_t requested_ms) {
+  const int32_t limit = REXCVAR_GET(guest_wait_log_ms);
+  if (limit <= 0 || taken_ns < uint64_t(limit) * 1000000ull) return;
+  char thread_name[32] = {};
+#ifndef _WIN32
+  pthread_getname_np(pthread_self(), thread_name, sizeof(thread_name));
+#endif
+  if (std::strncmp(thread_name, "JQ Worker 0", 11) != 0) return;
+  static std::atomic<uint32_t> logged{0};
+  if (logged.fetch_add(1) >= 400) return;
+  g_long_wait_handle = object->handle();
+  REXLOG_INFO("Long wait: '{}' waited {:.1f} ms on object {:08X} type {} '{}' (timeout {} ms)", thread_name,
+              taken_ns / 1e6, object->handle(), int(object->type()), object->name(), requested_ms);
+}
 // Guest waits per thread (guest_wait_stats): how often, how long asked and taken, how many timed
 // out. Finds frame pacing done with timed waits or sleeps that take longer on the host.
 void RecordGuestWait(const char* kind, int64_t requested_ms, uint64_t taken_ns, bool timed_out) {
@@ -268,6 +300,10 @@ X_STATUS XObject::Wait(uint32_t wait_reason, uint32_t processor_mode, uint32_t a
                                std::chrono::steady_clock::now() - wait_start)
                                .count()),
                   result == rex::thread::WaitResult::kTimeout);
+  LogLongWait(this,
+              uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - wait_start)
+                           .count()),
+              opt_timeout ? int64_t(timeout_ms.count()) : -1);
   XThread::CheckTitleTermination();
   switch (result) {
     case rex::thread::WaitResult::kSuccess:

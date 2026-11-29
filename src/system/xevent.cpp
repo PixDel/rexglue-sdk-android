@@ -73,12 +73,15 @@ void XEvent::Query(uint32_t* out_type, uint32_t* out_state) {
   }
 }
 
+void NoteObjectSet(uint32_t handle);  // xobject.cpp (guest_wait_log_ms)
 int32_t XEvent::Set(uint32_t priority_increment, bool wait) {
+  NoteObjectSet(handle());
   event_->Set();
   return 1;
 }
 
 int32_t XEvent::Pulse(uint32_t priority_increment, bool wait) {
+  NoteObjectSet(handle());
   event_->Pulse();
   return 1;
 }

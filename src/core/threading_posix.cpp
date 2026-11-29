@@ -72,18 +72,22 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 namespace rex::thread {
 
 #if REX_PLATFORM_ANDROID
-// Phones have one or two fast cores. The game's main thread is its frame's critical path, while
-// some guest threads (a job queue worker) spin idle on whatever core they get - often the fastest.
+// Phones have one or two fast cores. The game's main thread (Spyro's Adventure: "JQ Worker 0", the one
+// that calls VdSwap) is its frame's critical path: it runs alone on the fastest core. Several guest
+// threads poll with waits of a millisecond or less, thousands of wakeups a second; on the big cores
+// with the main thread they preempted it now and then, and a frame took 50-115 ms instead of 33 (the
+// 1 % lows on the Ayn Thor: 9-15 FPS at a 30 FPS limit, 24-26 with the main thread alone on its core).
 // Threads named in android_prime_core_threads run on the fastest core(s); the ones in
 // android_off_prime_threads on every other core.
-REXCVAR_DEFINE_STRING(android_prime_core_threads, "Game Master", "Kernel",
+REXCVAR_DEFINE_STRING(android_prime_core_threads, "JQ Worker 0", "Kernel",
                       "Android: comma-separated thread name prefixes to run on the fastest core");
 REXCVAR_DEFINE_STRING(android_off_prime_threads, "", "Kernel",
                       "Android: comma-separated thread name prefixes to keep off the fastest core");
-// The main thread waits for the job worker every frame (its top "function" is that wait), and the
-// GPU thread feeds the frame the main thread just built: both belong on the big cores, not on the
-// efficiency cores the scheduler gives a thread that looks lightly loaded.
-REXCVAR_DEFINE_STRING(android_big_core_threads, "JQ Worker,GPU Commands", "Kernel",
+// The GPU thread feeds the frame the main thread just built, and the other job workers do its jobs:
+// the big cores, not the efficiency cores the scheduler gives a thread that looks lightly loaded.
+// Game Master too, off the main thread's core (on every core but that one, the Xenos path ran at 8 FPS:
+// to be measured again).
+REXCVAR_DEFINE_STRING(android_big_core_threads, "JQ Worker,GPU Commands,GPU VSync,Game Master", "Kernel",
                       "Android: comma-separated thread name prefixes to run on the big cores "
                       "(neither the fastest nor the slowest ones)");
 // Android's performance hint API (ADPF, API 33+): the main thread reports how long each frame's
@@ -91,6 +95,11 @@ REXCVAR_DEFINE_STRING(android_big_core_threads, "JQ Worker,GPU Commands", "Kerne
 // before a frame runs late instead of after its governor notices the load.
 REXCVAR_DEFINE_BOOL(android_performance_hint, true, "Kernel",
                     "Android: report frame work times to the system (performance hint session)");
+// The target reported is this share of the frame time: at the whole frame time the system lowers the
+// clocks until the frame's work nearly fills it, and every heavier frame then runs late (the 1 % lows:
+// half the frame time measured better on the Ayn Thor).
+REXCVAR_DEFINE_DOUBLE(android_performance_hint_target, 0.5, "Kernel",
+                      "Android: the performance hint's target work time as a share of the frame time");
 
 namespace {
 bool NameMatches(const std::string& name, const std::string& list) {
@@ -354,6 +363,8 @@ void ReportFrameWork(std::chrono::nanoseconds work, std::chrono::nanoseconds tar
   static int64_t session_target = 0;
   static bool failed = false;
   if (!manager || failed) return;
+  target = std::chrono::nanoseconds(int64_t(double(target.count()) *
+                                            std::clamp(REXCVAR_GET(android_performance_hint_target), 0.1, 1.0)));
   AddHintThread(int32_t(gettid()));
   if (!session || hint_tids_changed.exchange(false)) {
     std::vector<int32_t> tids;

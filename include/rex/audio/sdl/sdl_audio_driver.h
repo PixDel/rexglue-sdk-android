@@ -33,6 +33,7 @@ class SDLAudioDriver : public AudioDriver {
   void Shutdown();
 
  protected:
+  static bool SDLCALL AppStateWatch(void* userdata, SDL_Event* event);  // Android: pause in the background
   static void SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
                           int total_amount);
 

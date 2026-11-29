@@ -77,6 +77,24 @@ SDLAudioDriver::~SDLAudioDriver() {
   assert_true(frames_unused_.empty());
 }
 
+#if REX_PLATFORM_ANDROID
+// Android: the sound pauses while the app is in the background (the home button, another app in front) and goes on
+// when it comes back. SDL pauses the game's loop there but not the audio device, and the title music kept playing
+// with the game minimized (Ayn Thor, 2026-11-29).
+bool SDLCALL SDLAudioDriver::AppStateWatch(void* userdata, SDL_Event* event) {
+  auto* driver = static_cast<SDLAudioDriver*>(userdata);
+  if (!driver->sdl_stream_) return true;
+  if (event->type == SDL_EVENT_WILL_ENTER_BACKGROUND) {
+    SDL_PauseAudioStreamDevice(driver->sdl_stream_);
+    REXAPU_INFO("audio: paused, the app is in the background");
+  } else if (event->type == SDL_EVENT_DID_ENTER_FOREGROUND) {
+    SDL_ResumeAudioStreamDevice(driver->sdl_stream_);
+    REXAPU_INFO("audio: resumed, the app is in front again");
+  }
+  return true;
+}
+#endif
+
 bool SDLAudioDriver::Initialize() {
   // Set audio category for proper OS audio handling
   SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");
@@ -177,6 +195,9 @@ bool SDLAudioDriver::Initialize() {
               static_cast<uint32_t>(obtained_spec.format), device_sample_frames_,
               static_cast<int>(sdl_device_channels_));
 
+#if REX_PLATFORM_ANDROID
+  SDL_AddEventWatch(AppStateWatch, this);
+#endif
   if (!SDL_ResumeAudioDevice(sdl_device)) {
     REXAPU_ERROR("SDL_ResumeAudioDevice() failed: {}", SDL_GetError());
     return false;
@@ -219,6 +240,9 @@ uint32_t SDLAudioDriver::wanted_queued_frames() const {
 }
 
 void SDLAudioDriver::Shutdown() {
+#if REX_PLATFORM_ANDROID
+  SDL_RemoveEventWatch(AppStateWatch, this);
+#endif
   if (sdl_stream_) {
     SDL_DestroyAudioStream(sdl_stream_);
     sdl_stream_ = nullptr;

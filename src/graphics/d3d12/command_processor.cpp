@@ -2571,6 +2571,47 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     }
   }
 
+  // gpu_lazy_resolve_copies_unscaled: the vertex buffers and memexport ranges are requested only
+  // after the bindings are set up, when nothing may be dispatched any more, so copies still
+  // pending there are written now (shared memory's RequestRanges hook takes the other readers:
+  // textures below, indices above, resolves).
+  if (texture_cache_->HasUnscaledLazyResolveCopies()) {
+    const Shader::ConstantRegisterMap& lazy_vertex_map = vertex_shader->constant_register_map();
+    for (uint32_t i = 0; i < rex::countof(lazy_vertex_map.vertex_fetch_bitmap); ++i) {
+      uint32_t vfetch_bits = lazy_vertex_map.vertex_fetch_bitmap[i];
+      uint32_t j;
+      while (rex::bit_scan_forward(vfetch_bits, &j)) {
+        vfetch_bits &= ~(uint32_t(1) << j);
+        xenos::xe_gpu_vertex_fetch_t vfetch_constant = regs.GetVertexFetch(i * 32 + j);
+        if (vfetch_constant.type == xenos::FetchConstantType::kVertex ||
+            vfetch_constant.type == xenos::FetchConstantType::kInvalidVertex) {
+          texture_cache_->MaterializeLazyResolveCopies(vfetch_constant.address << 2,
+                                                       vfetch_constant.size << 2,
+                                                       D3D12TextureCache::kLazyResolveUnscaled);
+        }
+      }
+    }
+    if (memexport_used) {
+      // Refilled below; the same ranges.
+      memexport_ranges_.clear();
+      if (memexport_used_vertex) {
+        draw_util::AddMemExportRanges(regs, *vertex_shader, memexport_ranges_);
+      }
+      if (memexport_used_pixel) {
+        draw_util::AddMemExportRanges(regs, *pixel_shader, memexport_ranges_);
+      }
+      if (memexport_ranges_.empty()) {
+        texture_cache_->MaterializeLazyResolveCopies(0, SharedMemory::kBufferSize,
+                                                     D3D12TextureCache::kLazyResolveUnscaled);
+      }
+      for (const draw_util::MemExportRange& memexport_range : memexport_ranges_) {
+        texture_cache_->MaterializeLazyResolveCopies(memexport_range.base_address_dwords << 2,
+                                                     memexport_range.size_bytes,
+                                                     D3D12TextureCache::kLazyResolveUnscaled);
+      }
+    }
+  }
+
   // Update the textures - this may bind pipelines.
   uint32_t used_texture_mask =
       vertex_shader->GetUsedTextureMaskAfterTranslation() |
@@ -2585,9 +2626,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     current_external_pipeline_ = nullptr;
   }
 
-  // Get dynamic rasterizer state.
-  uint32_t draw_resolution_scale_x = texture_cache_->draw_resolution_scale_x();
-  uint32_t draw_resolution_scale_y = texture_cache_->draw_resolution_scale_y();
+  // Get dynamic rasterizer state, at this draw's scale: 1x1 under
+  // draw_resolution_scale_threshold.
+  uint32_t draw_resolution_scale_x = render_target_cache_->GetDrawScaleX();
+  uint32_t draw_resolution_scale_y = render_target_cache_->GetDrawScaleY();
 
   bool convert_z_to_float24 =
       host_render_targets_used && render_target_cache_->depth_float24_convert_in_pixel_shader();
@@ -2604,8 +2646,10 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   viewport_key.normalized_depth_control = normalized_depth_control.value;
   std::memcpy(viewport_key.vport_regs, &regs[XE_GPU_REG_PA_CL_VPORT_XSCALE],
               sizeof(viewport_key.vport_regs));
+  // The scale can differ per draw (draw_resolution_scale_threshold): part of the key.
   viewport_key.flags = (uint32_t(convert_z_to_float24) << 0) |
-                       (uint32_t(host_render_targets_used) << 1) | (uint32_t(ps_writes_depth) << 2);
+                       (uint32_t(host_render_targets_used) << 1) | (uint32_t(ps_writes_depth) << 2) |
+                       (draw_resolution_scale_x << 3) | (draw_resolution_scale_y << 6);
 
   draw_util::ViewportInfo viewport_info;
   if (viewport_cache_valid_ && viewport_key == previous_viewport_key_) {
@@ -2642,6 +2686,14 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     return false;
   }
   // Must not call anything that can change the descriptor heap from now on!
+  // So shared memory's RequestRanges hook only counts from here (lazy copies written above).
+  struct LazyRequestHookSuppression {
+    SharedMemory& shared_memory;
+    explicit LazyRequestHookSuppression(SharedMemory& memory) : shared_memory(memory) {
+      shared_memory.SetBeforeRequestHookSuppressed(true);
+    }
+    ~LazyRequestHookSuppression() { shared_memory.SetBeforeRequestHookSuppressed(false); }
+  } lazy_request_hook_suppression(*shared_memory_);
 
   // Ensure vertex buffers are resident.
   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->constant_register_map();
@@ -3048,11 +3100,12 @@ bool D3D12CommandProcessor::IssueCopy() {
   ReadbackResolveMode readback_mode = GetReadbackResolveMode(REXCVAR_GET(d3d12_readback_resolve));
   if (readback_mode == ReadbackResolveMode::kDisabled) {
     uint32_t written_address, written_length;
+    bool written_scaled = true;
     if (!render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_, written_address,
-                                       written_length)) {
+                                       written_length, &written_scaled)) {
       return false;
     }
-    NoteResolvedRange(written_address, written_length, ResolveCopyBitsPerPixel());
+    NoteResolvedRange(written_address, written_length, ResolveCopyBitsPerPixel(), written_scaled);
     return true;
   }
   return IssueCopy_ReadbackResolvePath();
@@ -3060,15 +3113,16 @@ bool D3D12CommandProcessor::IssueCopy() {
 
 bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   uint32_t written_address, written_length;
+  bool written_scaled = true;
   if (!render_target_cache_->Resolve(*memory_, *shared_memory_, *texture_cache_, written_address,
-                                     written_length)) {
+                                     written_length, &written_scaled)) {
     return false;
   }
 
   if (!written_length) {
     return true;
   }
-  NoteResolvedRange(written_address, written_length, ResolveCopyBitsPerPixel());
+  NoteResolvedRange(written_address, written_length, ResolveCopyBitsPerPixel(), written_scaled);
   // Only the resolves the settings ask for (readback_resolve_max_size / _addresses): the
   // full-screen ones are the costly copies, and a game usually reads one known result.
   if (!IsResolveReadbackWanted(written_address, written_length)) {
@@ -3119,6 +3173,7 @@ bool D3D12CommandProcessor::IssueCopy_ReadbackResolvePath() {
   }
 
   if (!RecordResolveReadbackCopy(written_address, written_length, ResolveCopyBitsPerPixel(),
+                                 written_scaled && texture_cache_->IsDrawResolutionScaled(),
                                  rb.buffers[write_index])) {
     return true;
   }
@@ -3163,9 +3218,9 @@ uint32_t D3D12CommandProcessor::ResolveCopyBitsPerPixel() const {
 }
 
 bool D3D12CommandProcessor::RecordResolveReadbackCopy(uint32_t address, uint32_t length,
-                                                      uint32_t bits_per_pixel,
+                                                      uint32_t bits_per_pixel, bool scaled,
                                                       ID3D12Resource* destination) {
-  if (texture_cache_->IsDrawResolutionScaled()) {
+  if (scaled) {
     if (!resolve_downscale_pipeline_ || !resolve_downscale_root_signature_) {
       return false;
     }
@@ -3292,19 +3347,25 @@ bool D3D12CommandProcessor::RecordResolveReadbackCopy(uint32_t address, uint32_t
 }
 
 bool D3D12CommandProcessor::ReadBackResolvedRange(uint32_t address, uint32_t length,
-                                                  uint32_t bits_per_pixel, uint32_t clip_start,
-                                                  uint32_t clip_end) {
+                                                  uint32_t bits_per_pixel, bool scaled,
+                                                  uint32_t clip_start, uint32_t clip_end) {
   uint8_t* guest = memory_->TranslatePhysical(address);
   if (!guest) {
     return false;
   }
-  const bool is_scaled = texture_cache_->IsDrawResolutionScaled();
+  // A 1x resolve (draw_resolution_scale_threshold) is in shared memory, as without scaling.
+  const bool is_scaled = texture_cache_->IsDrawResolutionScaled() && scaled;
   // With scaling the data is only in the scaled copy, until the CPU writes over the range.
   if (is_scaled && !texture_cache_->IsRangeScaledResolved(address, length)) {
     return false;
   }
   if (!BeginSubmission(true)) {
     return false;
+  }
+  // gpu_lazy_resolve_copies: the skipped copies in the range first (this changes the current scaled
+  // resolve range, which is made current for the readback right after).
+  if (is_scaled) {
+    texture_cache_->MaterializeLazyResolveCopies(address, length);
   }
   if (is_scaled ? !texture_cache_->MakeScaledResolveRangeCurrent(address, length)
                 : !shared_memory_->RequestRange(address, length)) {
@@ -3339,7 +3400,7 @@ bool D3D12CommandProcessor::ReadBackResolvedRange(uint32_t address, uint32_t len
     requested_readback_mapping_ = mapping;
     requested_readback_buffer_size_ = size;
   }
-  if (!RecordResolveReadbackCopy(address, length, bits_per_pixel,
+  if (!RecordResolveReadbackCopy(address, length, bits_per_pixel, is_scaled,
                                  requested_readback_buffer_.Get())) {
     return false;
   }
@@ -3380,7 +3441,11 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
                     SUCCEEDED(queue_operations_since_submission_fence_->SetEventOnCompletion(
                         fence_value, fence_completion_event_)))) {
         PROFILE_CMD_BUFFER_STALL();
+        const auto wait_start = std::chrono::steady_clock::now();
         WaitForSingleObject(fence_completion_event_, INFINITE);
+        gpu_wait_us_ += std::chrono::duration_cast<std::chrono::microseconds>(
+                            std::chrono::steady_clock::now() - wait_start)
+                            .count();
         queue_operations_done_since_submission_signal_ = false;
       } else {
         REXGPU_ERROR(
@@ -3399,7 +3464,10 @@ void D3D12CommandProcessor::CheckSubmissionFence(uint64_t await_submission) {
     if (SUCCEEDED(
             submission_fence_->SetEventOnCompletion(await_submission, fence_completion_event_))) {
       PROFILE_CMD_BUFFER_STALL();
+      const auto wait_start = std::chrono::steady_clock::now();
       WaitForSingleObject(fence_completion_event_, INFINITE);
+      gpu_wait_us_ +=
+          std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - wait_start).count();
       submission_completed_ = submission_fence_->GetCompletedValue();
     }
   }
@@ -3509,6 +3577,33 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
   }
 }
 
+// The frames that began and the CPU's blocking waits for the GPU over a window, logged 30 s and 2 min after the first
+// frame, then every 10 min, 8 lines at most; the Vulkan backend's LogGpuWait does the same (Core of Light #136). A
+// wait near the whole frame time means the GPU is the limit; a small one, something on the CPU side.
+void D3D12CommandProcessor::LogGpuWait() {
+  const int64_t now_us =
+      std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  if (gpu_wait_since_us_ == 0) {
+    gpu_wait_since_us_ = now_us;
+    gpu_wait_us_ = 0;
+    gpu_wait_frames_ = 0;
+    return;
+  }
+  if (gpu_wait_reports_ >= 8) return;
+  const int64_t window_us = gpu_wait_reports_ == 0 ? 30000000 : gpu_wait_reports_ == 1 ? 90000000 : 600000000;
+  const int64_t span_us = now_us - gpu_wait_since_us_;
+  if (span_us < window_us || gpu_wait_frames_ == 0) return;
+  const double frame_ms = span_us / 1000.0 / double(gpu_wait_frames_);
+  const double wait_ms = gpu_wait_us_ / 1000.0 / double(gpu_wait_frames_);
+  REXGPU_INFO("D3D12: {:.1f} FPS over {:.0f} s, {:.2f} ms per frame, of it {:.2f} ms waiting for the GPU ({:.0f} %)",
+              gpu_wait_frames_ * 1000000.0 / double(span_us), span_us / 1000000.0, frame_ms, wait_ms,
+              frame_ms > 0 ? 100.0 * wait_ms / frame_ms : 0.0);
+  ++gpu_wait_reports_;
+  gpu_wait_since_us_ = now_us;
+  gpu_wait_us_ = 0;
+  gpu_wait_frames_ = 0;
+}
+
 bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
@@ -3545,6 +3640,8 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
   // submission), do something like dropping the draw command that wanted to
   // open the frame.
   if (is_opening_frame) {
+    ++gpu_wait_frames_;
+    LogGpuWait();
     // Update the completed frame index, also obtaining the actual completed
     // frame number (since the CPU may be actually less than 3 frames behind)
     // before reclaiming resources tracked with the frame number.
@@ -3959,8 +4056,9 @@ void D3D12CommandProcessor::UpdateSystemConstantValues(
 
   bool edram_rov_used =
       render_target_cache_->GetPath() == RenderTargetCache::Path::kPixelShaderInterlock;
-  uint32_t draw_resolution_scale_x = texture_cache_->draw_resolution_scale_x();
-  uint32_t draw_resolution_scale_y = texture_cache_->draw_resolution_scale_y();
+  // This draw's scale (1x1 under draw_resolution_scale_threshold, host render targets only).
+  uint32_t draw_resolution_scale_x = render_target_cache_->GetDrawScaleX();
+  uint32_t draw_resolution_scale_y = render_target_cache_->GetDrawScaleY();
 
   // Get the color info register values for each render target. Also, for ROV,
   // exclude components that don't exist in the format from the write mask.

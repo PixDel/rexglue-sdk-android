@@ -10,6 +10,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <functional>
@@ -22,6 +23,7 @@
 
 #include <rex/assert.h>
 #include <rex/graphics/edram_layout.h>
+#include <rex/graphics/pipeline/render_target/native_surfaces.h>
 #include <rex/graphics/pipeline/shader/shader.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/registers.h>
@@ -125,6 +127,15 @@ class RenderTargetCache {
   virtual ~RenderTargetCache();
 
   virtual Path GetPath() const = 0;
+  // Whether the backend makes and draws 1x render targets for draw_resolution_scale_threshold
+  // (D3D12 host render targets; the Vulkan backend isn't ported).
+  virtual bool SupportsScaleThreshold() const { return false; }
+  // Whether gpu_native_surfaces may drop the ownership transfers between render target kinds:
+  // D3D12 host render targets, where it was measured and checked. On Vulkan the picture comes
+  // out in false colours with it (Spyro's Adventure, Core of Light #76).
+  virtual bool SupportsNativeSurfaces() const { return false; }
+  // The sample count (log2) of the render target that last used the EDRAM tile, -1 if none did.
+  int OwnerMsaaSamplesLog2(uint32_t tile) const;
 
   // Resolution scaling on the EDRAM side is performed by multiplying the EDRAM
   // tile size by the resolution scale.
@@ -183,6 +194,15 @@ class RenderTargetCache {
   uint32_t SupersampleShiftY(xenos::MsaaSamples guest) const {
     return msaa_supersample_ ? uint32_t(guest >= xenos::MsaaSamples::k2X) : 0;
   }
+  // draw_resolution_scale_threshold (from Xenia Canary 74db632ab3): whether surfaces with this
+  // pitch render at 1x. Compares the tile-aligned width, so it's a pure function of key fields.
+  bool IsScaleNativeForPitch(uint32_t pitch_tiles_at_32bpp, xenos::MsaaSamples msaa_samples) const;
+  // The same for the current RB_SURFACE_INFO.
+  bool IsDrawScaleNative() const;
+  // Scale of the current draw: the global scale, or 1x1 under the threshold. Everything per draw
+  // must use these so a draw never mixes scales.
+  uint32_t GetDrawScaleX() const { return IsDrawScaleNative() ? 1 : draw_resolution_scale_x(); }
+  uint32_t GetDrawScaleY() const { return IsDrawScaleNative() ? 1 : draw_resolution_scale_y(); }
 
   // Virtual (both the common code and the implementation may do something
   // here), don't call from destructors (does work not needed for shutdown
@@ -264,6 +284,11 @@ class RenderTargetCache {
       uint32_t is_depth : 1;                                      // 23
       // Ignoring the blending precision and sRGB.
       uint32_t resource_format : xenos::kRenderTargetFormatBits;  // 27
+      // 1 if this render target is kept at the guest's resolution because of
+      // draw_resolution_scale_threshold. Native and scaled targets at the same base are distinct
+      // objects, and ownership can be transferred between them. The only classes are the global
+      // scale and 1x1.
+      uint32_t scale_native : 1;  // 28
     };
 
     RenderTargetKey() : key(0) { static_assert_size(*this, sizeof(key)); }
@@ -310,10 +335,18 @@ class RenderTargetCache {
     uint32_t GetWidth() const { return GetWidth(pitch_tiles_at_32bpp, msaa_samples); }
 
     std::string GetDebugName() const {
-      return fmt::format("RT @ {}t, <{}t>, {}xMSAA, {}", base_tiles, GetPitchTiles(),
-                         uint32_t(1) << uint32_t(msaa_samples), GetFormatName());
+      return fmt::format("RT @ {}t, <{}t>, {}xMSAA, {}{}", base_tiles, GetPitchTiles(),
+                         uint32_t(1) << uint32_t(msaa_samples), GetFormatName(), scale_native ? ", native" : "");
     }
   };
+
+  // The scale this render target is created and drawn at.
+  uint32_t GetKeyScaleX(RenderTargetKey key) const {
+    return key.scale_native ? 1 : draw_resolution_scale_x();
+  }
+  uint32_t GetKeyScaleY(RenderTargetKey key) const {
+    return key.scale_native ? 1 : draw_resolution_scale_y();
+  }
 
   class RenderTarget {
    public:
@@ -575,6 +608,12 @@ class RenderTargetCache {
   // need to be done (false in both empty and error cases).
   // TODO(Triang3l): Try to defer clears until the first draw in the next pass
   // (if it uses one or both render targets being cleared) for tile-based GPUs.
+  // True if everything owning the resolve source region is at the native scale: the resolve can
+  // then be done at 1x1 into shared memory instead of duplicating pixels into the scaled layout.
+  // Decided from the actual ownership, since one range can span both classes.
+  bool IsResolveSourceNativeOnly(uint32_t base, uint32_t row_length, uint32_t rows,
+                                 uint32_t pitch) const;
+
   bool PrepareHostRenderTargetsResolveClear(const draw_util::ResolveInfo& resolve_info,
                                             Transfer::Rectangle& clear_rectangle_out,
                                             RenderTarget*& depth_render_target_out,
@@ -697,6 +736,14 @@ class RenderTargetCache {
   void ChangeOwnership(RenderTargetKey dest, uint32_t start_tiles_base_relative,
                        uint32_t length_tiles, std::vector<Transfer>* transfers_append_out,
                        const Transfer::Rectangle* resolve_clear_cutout = nullptr);
+  // gpu_native_surfaces where this backend can (D3D12 host render targets), read now; logged once
+  // each time it changes.
+  bool NativeSurfaces();
+  // gpu_transfer_report, gpu_native_surfaces: counts the transfers into dest_key by kind; with
+  // gpu_native_surfaces also removes those KeepTransfer doesn't keep.
+  void NoteNativeSurfaceTransfers(std::vector<Transfer>& transfers, const RenderTargetKey& dest_key);
+  // Logs the counts every few seconds.
+  void ReportNativeSurfaceTransfers();
   // Whether every tile of the length_tiles from dest's base (with EDRAM addressing wrapping) is
   // owned by dest, as ChangeOwnership would leave it (render_target_update_skip_verify).
   bool IsRangeOwnedBy(RenderTargetKey dest, uint32_t length_tiles) const;
@@ -736,6 +783,20 @@ class RenderTargetCache {
   // render targets. They are reordered so for one source, all transfers are
   // consecutive in the array.
   std::vector<Transfer> last_update_transfers_[1 + xenos::kMaxColorRenderTargets];
+
+  // gpu_transfer_report, gpu_native_surfaces: the counts since the last report.
+  native_surfaces::TransferCounters native_surface_kept_;
+  native_surfaces::TransferCounters native_surface_dropped_;
+  std::chrono::steady_clock::time_point native_surface_last_report_ = std::chrono::steady_clock::now();
+  // gpu_native_surfaces: whether a transfer kind (native_surfaces::PairKey) is kept, decided once
+  // per kind (the keep list is set at start).
+  std::map<uint32_t, bool> native_surface_keep_by_pair_;
+  // Whether this backend and path can drop transfers for gpu_native_surfaces (InitializeCommon).
+  // The setting itself is read on each use (NativeSurfaces): games set its default in OnPostSetup,
+  // which can come after the cache started (Spyro's Adventure at scale 1, 2026-11-12).
+  bool native_surfaces_supported_ = false;
+  // NativeSurfaces' state as last logged (-1 none yet, 0 off, 1 on, 2 wanted but not here).
+  int native_surfaces_logged_ = -1;
 
   // Bumped by everything that changes ownership_ranges_ or may delete render targets (for
   // update_skip_).

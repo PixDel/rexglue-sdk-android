@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <cstdint>
 #include <utility>
 
@@ -44,6 +45,10 @@ REXCVAR_DEFINE_INT32(texture_cache_memory_limit_hard, 768, "GPU",
 REXCVAR_DEFINE_INT32(texture_cache_memory_limit_soft_lifetime, 30, "GPU",
                      "Soft texture cache memory limit lifetime (seconds)")
     .range(1, 3600);
+
+REXCVAR_DEFINE_BOOL(gpu_texture_load_report, false, "GPU",
+                    "Debug: log the texture loads from memory every five seconds (TEXLOADS), "
+                    "resolved textures and the rest");
 
 REXCVAR_DEFINE_BOOL(gpu_3d_to_2d_texture, true, "GPU",
                     "Sample problematic 3D textures through 2D-compatible wrappers")
@@ -310,6 +315,13 @@ void TextureCache::CompletedSubmissionUpdated(uint64_t completed_submission_inde
     assert_true(found_texture_it != textures_.end());
     if (found_texture_it != textures_.end()) {
       assert_true(found_texture_it->second.get() == texture);
+      auto by_base_page_range = textures_by_base_page_.equal_range(texture->key().base_page);
+      for (auto it = by_base_page_range.first; it != by_base_page_range.second; ++it) {
+        if (it->second == texture) {
+          textures_by_base_page_.erase(it);
+          break;
+        }
+      }
       textures_.erase(found_texture_it);
       // `texture` is invalid now.
     }
@@ -326,13 +338,26 @@ void TextureCache::BeginSubmission(uint64_t new_submission_index) {
 }
 
 void TextureCache::BeginFrame() {
+  if (REXCVAR_GET(gpu_texture_load_report)) {
+    const uint64_t now_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                         std::chrono::steady_clock::now().time_since_epoch())
+                                         .count());
+    if (!load_report_last_ms_) {
+      load_report_last_ms_ = now_ms;
+    } else if (now_ms - load_report_last_ms_ >= 5000) {
+      REXGPU_INFO("TEXLOADS resolved {} other {} in {} ms", load_report_resolved_.exchange(0),
+                  load_report_other_.exchange(0), now_ms - load_report_last_ms_);
+      load_report_last_ms_ = now_ms;
+    }
+  }
   // In case there was a failure to create something in the previous frame, make
   // sure bindings are reset so a new attempt will surely be made if the texture
   // is requested again.
   ResetTextureBindings();
 }
 
-void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled) {
+void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_unscaled,
+                                       bool resolution_scaled) {
   if (length_unscaled == 0) {
     return;
   }
@@ -354,9 +379,18 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_
       if (i == block_last && (page_last & 31) != 31) {
         add_bits &= (UINT32_C(1) << ((page_last & 31) + 1)) - 1;
       }
-      pages_changed |= (scaled_resolve_pages_[i] & add_bits) != add_bits;
-      scaled_resolve_pages_[i] |= add_bits;
-      scaled_resolve_pages_l2_[i >> 6] |= UINT64_C(1) << (i & 63);
+      if (resolution_scaled) {
+        pages_changed |= (scaled_resolve_pages_[i] & add_bits) != add_bits;
+        scaled_resolve_pages_[i] |= add_bits;
+        scaled_resolve_pages_l2_[i >> 6] |= UINT64_C(1) << (i & 63);
+      } else {
+        // Resolved at 1x into shared memory: clear the pages as the CPU write watch does.
+        pages_changed |= (scaled_resolve_pages_[i] & add_bits) != 0;
+        scaled_resolve_pages_[i] &= ~add_bits;
+        if (!scaled_resolve_pages_[i]) {
+          scaled_resolve_pages_l2_[i >> 6] &= ~(UINT64_C(1) << (i & 63));
+        }
+      }
     }
     if (pages_changed) {
       scaled_resolve_pages_generation_.fetch_add(1, std::memory_order_release);
@@ -366,6 +400,32 @@ void TextureCache::MarkRangeAsResolved(uint32_t start_unscaled, uint32_t length_
   // Invalidate textures. Toggling individual textures between scaled and
   // unscaled also relies on invalidation through shared memory.
   shared_memory().RangeWrittenByGpu(start_unscaled, length_unscaled);
+}
+
+void TextureCache::CaptureUpToDateBeforeResolve(uint32_t start, uint32_t length) {
+  if (length == 0) {
+    return;
+  }
+  start &= 0x1FFFFFFF;
+  length = std::min(length, 0x20000000 - start);
+  uint32_t page_first = start >> 12;
+  uint32_t page_last = (start + length - 1) >> 12;
+  auto global_lock = global_critical_region_.Acquire();
+  if (textures_by_base_page_.size() < size_t(page_last - page_first + 1)) {
+    // Fewer textures than pages - cheaper to check every texture.
+    for (auto& pair : textures_by_base_page_) {
+      if (pair.first >= page_first && pair.first <= page_last) {
+        pair.second->CaptureBaseUpToDateBeforeResolve(global_lock);
+      }
+    }
+    return;
+  }
+  for (uint32_t page = page_first; page <= page_last; ++page) {
+    auto range = textures_by_base_page_.equal_range(page);
+    for (auto it = range.first; it != range.second; ++it) {
+      it->second->CaptureBaseUpToDateBeforeResolve(global_lock);
+    }
+  }
 }
 
 uint32_t TextureCache::GuestToHostSwizzle(uint32_t guest_swizzle, uint32_t host_format_swizzle) {
@@ -439,6 +499,10 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
 
   Texture& texture = *pending_load.texture;
   TextureKey texture_key = texture.key();
+  if (pending_load.load_base) {
+    (texture_key.scaled_resolve ? load_report_resolved_ : load_report_other_)
+        .fetch_add(1, std::memory_order_relaxed);
+  }
   if (texture_key.scaled_resolve) {
     // Make sure all the scaled resolve memory is resident and accessible from
     // the shader, including any possible padding that hasn't yet been touched
@@ -802,6 +866,18 @@ void TextureCache::Texture::WatchCallback(
   }
 }
 
+void TextureCache::ForEachTextureAtBasePage(uint32_t base_page,
+                                            const std::function<void(Texture&)>& visit) {
+  auto range = textures_by_base_page_.equal_range(base_page);
+  for (auto it = range.first; it != range.second; ++it) {
+    visit(*it->second);
+  }
+}
+
+void TextureCache::MakeTextureUpToDateAndWatch(Texture& texture) {
+  texture.MakeUpToDateAndWatch(global_critical_region_.Acquire());
+}
+
 void TextureCache::WatchCallback(const std::unique_lock<std::recursive_mutex>& global_lock,
                                  void* context, void* data, uint64_t argument,
                                  bool invalidated_by_gpu) {
@@ -812,6 +888,7 @@ void TextureCache::WatchCallback(const std::unique_lock<std::recursive_mutex>& g
 
 void TextureCache::DestroyAllTextures(bool from_destructor) {
   ResetTextureBindings(from_destructor);
+  textures_by_base_page_.clear();
   textures_.clear();
   COUNT_profile_set("gpu/texture_cache/textures", 0);
 }
@@ -963,6 +1040,7 @@ TextureCache::Texture* TextureCache::FindOrCreateTexture(TextureKey key) {
     }
     assert_true(new_texture->key() == key);
     texture = textures_.emplace(key, std::move(new_texture)).first->second.get();
+    textures_by_base_page_.emplace(uint32_t(key.base_page), texture);
   }
   COUNT_profile_set("gpu/texture_cache/textures", textures_.size());
   texture->LogAction("Created");

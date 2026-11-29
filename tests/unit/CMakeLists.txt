@@ -9,10 +9,12 @@ add_executable(unit_tests
     core/fiber_test.cpp
     core/filesystem_test.cpp
     core/vfs_overwrite_test.cpp
+    core/vfs_overlay_test.cpp
     core/hash_test.cpp
     core/log_redact_test.cpp
     core/stream_test.cpp
     core/chrono_test.cpp
+    core/wait_multiple_test.cpp
     ppc/import_function_test.cpp
     ppc/stack_test.cpp
     system/guest_path_test.cpp

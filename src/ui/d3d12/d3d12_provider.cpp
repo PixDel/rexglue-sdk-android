@@ -20,6 +20,7 @@
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
 
+#include <dxgi1_6.h>
 #include <malloc.h>
 
 REXCVAR_DEFINE_BOOL(d3d12_debug, false, "UI/D3D12", "Enable Direct3D 12 and DXGI debug layer")
@@ -37,7 +38,9 @@ REXCVAR_DEFINE_BOOL(d3d12_break_on_warning, false, "UI/D3D12",
                     "Break on Direct3D 12 validation warnings");
 
 REXCVAR_DEFINE_INT32(d3d12_adapter, -1, "UI/D3D12",
-                     "Index of the DXGI adapter to use (-1 for any physical, -2 for WARP)")
+                     "Index of the DXGI adapter to use, in EnumAdapters1's order (-2 for WARP; "
+                     "-1 or any other negative value: the first physical adapter in Windows' "
+                     "high-performance order)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_INT32(d3d12_queue_priority, 1, "UI/D3D12",
@@ -267,10 +270,26 @@ bool D3D12Provider::Initialize() {
     return false;
   }
 
-  // Choose the adapter.
+  // Choose the adapter. "Any physical adapter" (every negative value but -2, WARP) goes in Windows'
+  // high-performance order when the factory has it: EnumAdapters1 lists the adapter the screen
+  // hangs on first, which on a laptop with switchable graphics is the processor's own. An Intel
+  // UHD 630 next to a GTX 1060 drew Spyro's Adventure as coloured blocks (Core of Light #164). That
+  // order also wins over a "Power saving" choice in Windows' graphics settings (accepted: the games
+  // need the fast card); d3d12_adapter >= 0 picks by EnumAdapters1's index instead.
+  Microsoft::WRL::ComPtr<IDXGIFactory6> dxgi_factory6;
+  if (REXCVAR_GET(d3d12_adapter) < 0 && REXCVAR_GET(d3d12_adapter) != -2) {
+    dxgi_factory->QueryInterface(IID_PPV_ARGS(&dxgi_factory6));
+  }
+  auto enum_adapter = [&](uint32_t index, IDXGIAdapter1** adapter_out) {
+    if (dxgi_factory6) {
+      return dxgi_factory6->EnumAdapterByGpuPreference(index, DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE,
+                                                       IID_PPV_ARGS(adapter_out));
+    }
+    return dxgi_factory->EnumAdapters1(index, adapter_out);
+  };
   uint32_t adapter_index = 0;
   IDXGIAdapter1* adapter = nullptr;
-  while (dxgi_factory->EnumAdapters1(adapter_index, &adapter) == S_OK) {
+  while (enum_adapter(adapter_index, &adapter) == S_OK) {
     DXGI_ADAPTER_DESC1 adapter_desc;
     if (SUCCEEDED(adapter->GetDesc1(&adapter_desc))) {
       if (SUCCEEDED(pfn_d3d12_create_device_(adapter, D3D_FEATURE_LEVEL_11_0, _uuidof(ID3D12Device),
@@ -294,6 +313,7 @@ bool D3D12Provider::Initialize() {
     adapter = nullptr;
     ++adapter_index;
   }
+  dxgi_factory6.Reset();
   if (adapter == nullptr) {
     REXLOG_ERROR(
         "Failed to get an adapter supporting Direct3D 12 with the feature "
@@ -315,6 +335,7 @@ bool D3D12Provider::Initialize() {
     char* adapter_name_mb = reinterpret_cast<char*>(alloca(adapter_name_mb_size));
     if (WideCharToMultiByte(CP_UTF8, 0, adapter_desc.Description, -1, adapter_name_mb,
                             adapter_name_mb_size, nullptr, nullptr) != 0) {
+      adapter_description_ = adapter_name_mb;
       REXGPU_INFO("DXGI adapter: {} (vendor 0x{:04X}, device 0x{:04X})", adapter_name_mb,
                   adapter_desc.VendorId, adapter_desc.DeviceId);
     }

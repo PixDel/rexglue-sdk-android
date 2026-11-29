@@ -13,11 +13,15 @@ static_assert(REX_PLATFORM_LINUX || REX_PLATFORM_MAC, "This file is POSIX-only")
 
 #include <signal.h>
 
+#include <algorithm>
 #include <atomic>
 #include <vector>
 #include <mutex>
 #include <algorithm>
 #include <array>
+#include <condition_variable>
+#include <mutex>
+#include <vector>
 #include <cerrno>
 #include <cstddef>
 #include <ctime>
@@ -478,6 +482,24 @@ static sem_t* RexCreateAnonymousSemaphore() {
 }
 #endif  // __APPLE__
 
+// A thread in PosixConditionBase::WaitMultiple, registered with each object it waits on: a signal on any of them wakes
+// it at once. It used to look again only after sleeping up to 1 ms, so every blocking wait on several objects could end
+// up to 1 ms late; Spyro's Adventure makes about 650 of those a second in a level (about 11 a frame at 60 FPS), and on
+// Linux it ran at a third of its frame rate with no thread busy (Core of Light #136).
+struct MultiWaiter {
+  std::mutex mutex;
+  std::condition_variable cond;
+  bool woken = false;  // Protected by mutex
+
+  void Wake() {
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      woken = true;
+    }
+    cond.notify_one();
+  }
+};
+
 class PosixConditionBase {
  public:
   PosixConditionBase() {
@@ -531,29 +553,6 @@ class PosixConditionBase {
     }
   }
 
-  // WaitMultiple can't wait on several handles' own condition variables at once, so every signal
-  // also bumps one shared counter and wakes the threads in WaitMultiple, which sleep on it instead
-  // of polling every millisecond (which added up to 1 ms per wait and spun at short timeouts).
-  static std::mutex& MultiWaitMutex() {
-    static std::mutex mutex;
-    return mutex;
-  }
-  static std::condition_variable& MultiWaitCondition() {
-    static std::condition_variable condition;
-    return condition;
-  }
-  static uint64_t& MultiWaitEpoch() {
-    static uint64_t epoch = 0;
-    return epoch;
-  }
-  static void NotifyMultiWaiters() {
-    {
-      std::lock_guard<std::mutex> lock(MultiWaitMutex());
-      ++MultiWaitEpoch();
-    }
-    MultiWaitCondition().notify_all();
-  }
-
   static std::pair<WaitResult, size_t> WaitMultiple(std::vector<PosixConditionBase*>&& handles,
                                                     bool wait_all,
                                                     std::chrono::milliseconds timeout) {
@@ -569,12 +568,26 @@ class PosixConditionBase {
                         ? std::chrono::steady_clock::time_point::max()
                         : start_time + timeout;
 
-    while (true) {
-      uint64_t seen_epoch;
-      {
-        std::lock_guard<std::mutex> lock(MultiWaitMutex());
-        seen_epoch = MultiWaitEpoch();
+    // Registered before the first look, so a signal between a look and the sleep below still wakes it; taken off
+    // again on every way out (after the locks of the last look are released: they are inside the loop).
+    MultiWaiter waiter;
+    for (PosixConditionBase* handle : handles) {
+      auto lock = handle->LockMutex();
+      handle->waiters_.push_back(&waiter);
+    }
+    struct Unregister {
+      const std::vector<PosixConditionBase*>& handles;
+      MultiWaiter* waiter;
+      ~Unregister() {
+        for (PosixConditionBase* handle : handles) {
+          auto lock = handle->LockMutex();
+          auto& list = handle->waiters_;
+          list.erase(std::remove(list.begin(), list.end(), waiter), list.end());
+        }
       }
+    } unregister{handles, &waiter};
+
+    while (true) {
       size_t first_signaled = std::numeric_limits<size_t>::max();
       bool condition_met = false;
       bool all_locked = true;
@@ -650,13 +663,16 @@ class PosixConditionBase {
         return std::make_pair<WaitResult, size_t>(WaitResult::kTimeout, 0);
       }
 
-      // Until any handle is signaled (or the timeout); re-checked at least every 10 ms anyway.
-      {
-        const auto wake = std::min(end_time, now + std::chrono::milliseconds(10));
-        std::unique_lock<std::mutex> lock(MultiWaitMutex());
-        MultiWaitCondition().wait_until(lock, wake,
-                                        [&] { return MultiWaitEpoch() != seen_epoch; });
+      // Until a signal on one of the objects (NotifyWaiters) or the deadline, at most 1 ms at a time as before (a
+      // change that comes without a signal is still seen). At full precision: a duration_cast to milliseconds
+      // rounded anything under 1 ms down to a zero wait, and a thread waiting with no timeout spun a whole core.
+      std::chrono::steady_clock::duration slice = std::chrono::milliseconds(1);
+      if (timeout != std::chrono::milliseconds::max()) {
+        slice = std::min<std::chrono::steady_clock::duration>(end_time - now, slice);
       }
+      std::unique_lock<std::mutex> lock(waiter.mutex);
+      waiter.cond.wait_for(lock, slice, [&waiter] { return waiter.woken; });
+      waiter.woken = false;
     }
   }
 
@@ -667,8 +683,35 @@ class PosixConditionBase {
  protected:
   inline virtual bool signaled() const = 0;
   inline virtual void post_execution() = 0;
+
+  // With mutex_ held, after the object became signaled: wakes the threads waiting on it alone (cond_) and those in
+  // WaitMultiple with it (waiters_).
+  void NotifyWaiters() {
+    cond_.notify_all();
+    for (MultiWaiter* waiter : waiters_) {
+      waiter->Wake();
+    }
+  }
+
+  // mutex_, taken over from a thread that ended while holding it (robust mutexes on Linux, as in Wait).
+  std::unique_lock<std::mutex> LockMutex() {
+#if REX_PLATFORM_LINUX
+    auto native_mutex = static_cast<pthread_mutex_t*>(mutex_.native_handle());
+    const int result = pthread_mutex_lock(native_mutex);
+    if (result == EOWNERDEAD) {
+      pthread_mutex_consistent(native_mutex);
+    } else if (result != 0) {
+      return std::unique_lock<std::mutex>(mutex_);  // not taken: std::mutex::lock reports the error
+    }
+    return std::unique_lock<std::mutex>(mutex_, std::adopt_lock);
+#else
+    return std::unique_lock<std::mutex>(mutex_);
+#endif
+  }
+
   std::condition_variable cond_;
   std::mutex mutex_;
+  std::vector<MultiWaiter*> waiters_;  // Protected by mutex_
 };
 
 // There really is no native POSIX handle for a single wait/signal construct
@@ -688,8 +731,7 @@ class PosixCondition<Event> : public PosixConditionBase {
   bool Signal() override {
     auto lock = std::unique_lock<std::mutex>(mutex_);
     signal_ = true;
-    cond_.notify_all();
-    NotifyMultiWaiters();
+    NotifyWaiters();
     return true;
   }
 
@@ -726,8 +768,7 @@ class PosixCondition<Semaphore> : public PosixConditionBase {
       *out_previous_count = count_;
     }
     count_ += release_count;
-    cond_.notify_all();
-    NotifyMultiWaiters();
+    NotifyWaiters();
     return true;
   }
 
@@ -759,8 +800,7 @@ class PosixCondition<Mutant> : public PosixConditionBase {
       --count_;
       // Free to be acquired by another thread
       if (count_ == 0) {
-        cond_.notify_all();
-        NotifyMultiWaiters();
+        NotifyWaiters();
       }
       return true;
     }
@@ -792,8 +832,7 @@ class PosixCondition<Timer> : public PosixConditionBase {
   bool Signal() override {
     std::lock_guard<std::mutex> lock(mutex_);
     signal_ = true;
-    cond_.notify_all();
-    NotifyMultiWaiters();
+    NotifyWaiters();
     return true;
   }
 
@@ -1228,9 +1267,8 @@ class PosixCondition<Thread> : public PosixConditionBase {
 
       exit_code_ = exit_code;
       signaled_ = true;
-      cond_.notify_all();
+      NotifyWaiters();
     }
-    NotifyMultiWaiters();
     if (is_current_thread) {
       pthread_exit(reinterpret_cast<void*>(exit_code));
     } else {
@@ -1357,7 +1395,9 @@ std::chrono::milliseconds ComputeAlertableWaitTimeout(
   if (deadline == std::chrono::steady_clock::time_point::max()) {
     return kAlertablePollSlice;
   }
-  auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(
+  // Rounded up: truncating would turn the last part of a deadline (less than 1 ms) into a zero wait, which
+  // returns at once, so the caller's loop spins until the deadline has passed.
+  auto remaining = std::chrono::ceil<std::chrono::milliseconds>(
       deadline - std::chrono::steady_clock::now());
   if (remaining <= std::chrono::milliseconds::zero()) {
     return std::chrono::milliseconds::zero();
@@ -1745,8 +1785,7 @@ void* PosixCondition<Thread>::ThreadStartRoutine(void* parameter) {
     std::unique_lock<std::mutex> lock(thread->handle_.mutex_);
     thread->handle_.exit_code_ = 0;
     thread->handle_.signaled_ = true;
-    thread->handle_.cond_.notify_all();
-    PosixConditionBase::NotifyMultiWaiters();
+    thread->handle_.NotifyWaiters();
   }
 
   current_thread_ = nullptr;

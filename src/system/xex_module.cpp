@@ -15,6 +15,7 @@
 #include "pe/pe_image.h"
 
 #include <algorithm>
+#include <cstring>
 #include <unordered_map>
 
 #include <fmt/format.h>
@@ -57,6 +58,51 @@ void aes_decrypt_buffer(const uint8_t* session_key, const uint8_t* input_buffer,
 }
 
 namespace rex::runtime {
+
+namespace {
+
+// The unpacked image against the header's page digests, once after loading (Core of Light #118, 2026-11-22: a disc
+// whose code matched a supported one crashed in the CRT start-up on a pointer in read-only data that held text; this
+// says whether such an image was unpacked right). Page descriptor i-1 holds SHA-1(the pages of run i, then the 24
+// bytes of descriptor i), found on SuperChargers' disc: every code and read-only run matched; the first run's digest
+// isn't in the table, so runs 1..n-1 are checked. Logs one line. Reads only (~25 MB of SHA-1, before the game runs).
+void CheckImageDigests(const uint8_t* image, uint32_t base, uint32_t image_size,
+                       const xex2_page_descriptor* descs, uint32_t count, uint32_t page_size) {
+  static_assert(sizeof(xex2_page_descriptor) == 24, "a page descriptor is 24 bytes");
+  uint64_t offset = 0;
+  uint32_t checked = 0;
+  uint32_t bad = 0;
+  std::string first;
+  for (uint32_t i = 0; i < count; ++i) {
+    const uint32_t value = descs[i].value;
+    const uint64_t size = uint64_t(value >> 4) * page_size;
+    if (i > 0 && offset + size <= image_size) {
+      uint8_t digest[0x14];
+      sha1::SHA1 s;
+      s.processBytes(image + offset, size_t(size));
+      s.processBytes(&descs[i], sizeof(xex2_page_descriptor));
+      s.finalize(digest);
+      ++checked;
+      if (std::memcmp(digest, descs[i - 1].data_digest, sizeof(digest)) != 0) {
+        if (bad++ < 3) {
+          static const char* const kKinds[] = {"?", "code", "data", "read-only data"};
+          first += fmt::format("{}{:08X} ({} pages, {})", first.empty() ? "" : ", ", uint32_t(base + offset),
+                               value >> 4, kKinds[(value & 0xF) < 4 ? (value & 0xF) : 0]);
+        }
+      }
+    }
+    offset += size;
+  }
+  if (bad == 0) {
+    REXLOG_INFO("XEX image: all {} page runs after the first match the header", checked);
+  } else {
+    REXLOG_WARN("XEX image: {} of {} page runs don't match the header, from {}: the loaded image isn't what "
+                "its own header says (unpacked wrong here, or the file is damaged)",
+                bad, checked, first);
+  }
+}
+
+}  // namespace
 
 using rex::system::KernelState;
 
@@ -505,6 +551,7 @@ int XexModule::ReadImageUncompressed(const void* xex_addr, size_t xex_length) {
           ->AllocFixed(base_address_, uncompressed_size, 4096,
                        rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit,
                        rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite);
+  loaded_image_size_ = alloc_result ? uncompressed_size : 0;
   if (!alloc_result) {
     REXLOG_ERROR("Unable to allocate XEX memory at {:08X}-{:08X}.", base_address_,
                  uncompressed_size);
@@ -568,6 +615,7 @@ int XexModule::ReadImageBasicCompressed(const void* xex_addr, size_t xex_length)
       heap->AllocFixed(base_address_, total_size, 4096,
                        rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit,
                        rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite);
+  loaded_image_size_ = alloc_result ? total_size : 0;
   if (!alloc_result) {
     REXLOG_ERROR("Unable to allocate XEX memory at {:08X}-{:08X}.", base_address_,
                  uncompressed_size);
@@ -713,6 +761,7 @@ int XexModule::ReadImageCompressed(const void* xex_addr, size_t xex_length) {
                 base_address_, uncompressed_size, 4096,
                 rex::memory::kMemoryAllocationReserve | rex::memory::kMemoryAllocationCommit,
                 rex::memory::kMemoryProtectRead | rex::memory::kMemoryProtectWrite);
+    loaded_image_size_ = alloc_result ? uncompressed_size : 0;
 
     if (alloc_result) {
       uint8_t* buffer = memory()->TranslateVirtual(base_address_);
@@ -910,6 +959,22 @@ bool XexModule::Load(const std::string_view name, const std::string_view path, c
     if (result_code) {
       REXLOG_ERROR("XEX load failed with code {}, tried both encryption keys", result_code);
       return false;
+    }
+  }
+
+  // Not for a patch (a title update: ReadImage unpacks nothing for it). The descriptors are read only
+  // as far as the header holds them, the image only as far as ReadImage allocated it (a damaged file
+  // may claim more; found in a review, 2026-11-22).
+  if (!is_patch() && loaded_image_size_) {
+    const auto* header_begin = xex_header_mem_.data();
+    const auto* header_end = header_begin + xex_header_mem_.size();
+    const auto* descs = reinterpret_cast<const uint8_t*>(sec_header->page_descriptors);
+    uint32_t count = sec_header->page_descriptor_count;
+    if (descs >= header_begin && descs <= header_end) {
+      count = std::min<uint32_t>(count, uint32_t((header_end - descs) / sizeof(xex2_page_descriptor)));
+      CheckImageDigests(memory()->TranslateVirtual<const uint8_t*>(base_address_), base_address_,
+                        loaded_image_size_, sec_header->page_descriptors, count,
+                        memory()->LookupHeap(base_address_)->page_size());
     }
   }
 

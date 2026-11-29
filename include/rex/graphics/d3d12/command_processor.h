@@ -222,6 +222,9 @@ class D3D12CommandProcessor : public CommandProcessor {
   bool IssueDraw(xenos::PrimitiveType primitive_type, uint32_t index_count,
                  IndexBufferInfo* index_buffer_info, bool major_mode_explicit) override;
   bool IssueCopy() override;
+  int EdramOwnerMsaaSamplesLog2(uint32_t base_tiles) const override {
+    return render_target_cache_ ? render_target_cache_->OwnerMsaaSamplesLog2(base_tiles) : -1;
+  }
 
  private:
   static constexpr uint32_t kQueueFrames = 3;
@@ -375,10 +378,12 @@ class D3D12CommandProcessor : public CommandProcessor {
   // Records the copy of a resolved guest range into `destination` (a readback buffer of at least
   // `length` bytes), downscaled to 1x first when the resolution is scaled (the scaled range must
   // be current then). False if it can't.
+  // scaled: the range is in the scaled resolve memory (downscaled for the copy), else in shared
+  // memory (copied as it is).
   bool RecordResolveReadbackCopy(uint32_t address, uint32_t length, uint32_t bits_per_pixel,
-                                 ID3D12Resource* destination);
+                                 bool scaled, ID3D12Resource* destination);
   bool ReadBackResolvedRange(uint32_t address, uint32_t length, uint32_t bits_per_pixel,
-                             uint32_t clip_start, uint32_t clip_end) override;
+                             bool scaled, uint32_t clip_start, uint32_t clip_end) override;
   bool IssueDraw_MemexportReadbackFullPath(uint32_t total_size);
   bool IssueDraw_MemexportReadbackFastPath(uint32_t total_size);
 
@@ -456,6 +461,13 @@ class D3D12CommandProcessor : public CommandProcessor {
   // submissions. Values updated in the beginning of a frame.
   uint64_t frame_current_ = 1;
   uint64_t frame_completed_ = 0;
+  // How long the CPU waited for the GPU (blocking fence waits) and how many frames began, logged a few times per
+  // session (LogGpuWait), as the Vulkan backend does: near the whole frame time = the GPU is the limit.
+  int64_t gpu_wait_us_ = 0;
+  uint64_t gpu_wait_frames_ = 0;
+  int64_t gpu_wait_since_us_ = 0;
+  int gpu_wait_reports_ = 0;
+  void LogGpuWait();
   // Submission indices of frames that have already been submitted.
   uint64_t closed_frame_submissions_[kQueueFrames] = {};
 

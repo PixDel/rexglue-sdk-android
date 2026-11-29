@@ -35,18 +35,6 @@
 REXCVAR_DEFINE_BOOL(d3d12_allow_variable_refresh_rate_and_tearing, true, "UI/D3D12",
                     "Allow variable refresh rate and tearing");
 
-// frame_rate_limit is defined in presenter.cpp (shared by every backend).
-
-// A game whose frame waits for the next vblank after its swap (presentation interval 1) drops to
-// half the rate as soon as a frame takes longer than one vblank: at frame_rate_limit 60 a 19 ms
-// frame waits for the second 60 Hz vblank, so it runs at 30 (Spyro's Adventure, 2026-10-24). A
-// faster guest vblank lets such a frame go at the next one while ThrottleGuestTickRate
-// (xboxkrnl_video.cpp) still caps the rate at frame_rate_limit. Only for games that pace by real
-// time, not by counting vblanks: those would run faster. Used by the vsync worker
-// (graphics_system.cpp), defined here with frame_rate_limit so a game can set it before the GPU
-// plugin is loaded. 0: the vblank at the video mode's rate or frame_rate_limit, whichever is higher.
-// guest_vblank_rate is defined in graphics_system.cpp (shared by every backend).
-
 namespace rex::ui::d3d12 {
 
 // Generated with `xb buildshaders`.
@@ -1200,9 +1188,14 @@ Presenter::PaintResult D3D12Presenter::PaintAndPresentImpl(bool execute_ui_drawe
   // fullscreen is ever used in, the allow tearing flag must not be passed in
   // fullscreen, but DXGI fullscreen is largely unneeded with the flip
   // presentation model used in Direct3D 12).
+  // Tearing only with vsync off: the games' VSync setting promises a picture that never tears, and
+  // a player saw it tear with VSync on (Core of Light #75). Without the flag the flip model still
+  // doesn't wait here; the newest frame is shown at the next vblank instead of mid-scan. vsync is
+  // the GPU plugin's setting (graphics/command_processor.cpp), so it is looked up by name.
+  const bool allow_tearing =
+      paint_context_.swap_chain_allows_tearing && !rex::cvar::Query<bool>("vsync");
   HRESULT present_result = paint_context_.swap_chain->Present(
-      0, DXGI_PRESENT_RESTART |
-             (paint_context_.swap_chain_allows_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0));
+      0, DXGI_PRESENT_RESTART | (allow_tearing ? DXGI_PRESENT_ALLOW_TEARING : 0));
   // Even if presentation has failed, work might have been enqueued anyway
   // internally before the failure according to Jesse Natalie from the DirectX
   // Discord server.

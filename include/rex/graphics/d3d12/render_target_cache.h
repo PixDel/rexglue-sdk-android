@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <deque>
@@ -60,6 +61,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   void BeginSubmission();
 
   Path GetPath() const override { return path_; }
+  bool SupportsScaleThreshold() const override { return true; }
+  bool SupportsNativeSurfaces() const override { return true; }
 
   bool Update(bool is_rasterization_done, reg::RB_DEPTHCONTROL normalized_depth_control,
               uint32_t normalized_color_mask, const Shader& vertex_shader) override;
@@ -80,9 +83,11 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   // Performs the resolve to a shared memory area according to the current
   // register values, and also clears the render targets if needed. Must be in a
   // frame for calling.
+  // written_scaled_out: whether the data went to the scaled resolve memory rather than shared
+  // memory (a resolve at 1x under draw_resolution_scale_threshold doesn't).
   bool Resolve(const memory::Memory& memory, D3D12SharedMemory& shared_memory,
                D3D12TextureCache& texture_cache, uint32_t& written_address_out,
-               uint32_t& written_length_out);
+               uint32_t& written_length_out, bool* written_scaled_out = nullptr);
 
   // For host render targets.
 
@@ -195,6 +200,12 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
       kResolveCopyShaders4096[size_t(draw_util::ResolveCopyShaderIndex::kCount)];
   ID3D12PipelineState* resolve_copy_pipelines_[size_t(draw_util::ResolveCopyShaderIndex::kCount)] =
       {};
+  // Unscaled variants for resolves whose sources are all 1x (draw_resolution_scale_threshold),
+  // made only with resolution scaling (else the main set is unscaled already). Their own root
+  // signature: the scaled shaders' constants and destination assume the scaled resolve memory.
+  ID3D12RootSignature* resolve_copy_native_root_signature_ = nullptr;
+  ID3D12PipelineState*
+      resolve_copy_native_pipelines_[size_t(draw_util::ResolveCopyShaderIndex::kCount)] = {};
 
   // For host render targets.
 
@@ -384,6 +395,10 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
       // swapping of 40-sample columns as opposed to the host render target -
       // this is done only for the color source).
       uint32_t host_depth_source_is_copy : 1;
+      // The scale classes of the two sides (draw_resolution_scale_threshold): the shader bakes
+      // each side's tile size and the conversion between the scale spaces.
+      uint32_t dest_scale_native : 1;
+      uint32_t source_scale_native : 1;
 
       // Last bits because this affects the root signature - after sorting, only
       // change it as fewer times as possible. Depth buffers have an additional
@@ -479,6 +494,12 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
       // Last bit because this affects the root signature - after sorting, only
       // change it at most once. Depth buffers have an additional stencil SRV.
       uint32_t is_depth : 1;
+      // A 1x render target (draw_resolution_scale_threshold): dumping it to the scaled EDRAM
+      // layout duplicates its guest pixels.
+      uint32_t source_scale_native : 1;
+      // source_scale_native only: address the EDRAM buffer with the plain 1x tile layout (a
+      // resolve whose sources are all 1x).
+      uint32_t native_layout : 1;
     };
 
     DumpPipelineKey() : key(0) { static_assert_size(*this, sizeof(key)); }
@@ -654,18 +675,97 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
 
   ID3D12PipelineState* GetOrCreateDumpPipeline(DumpPipelineKey key);
   ID3D12PipelineState* GetOrCreateDirectResolvePipeline(DirectResolvePipelineKey key);
+  // Which direct resolve shader reads the render target.
+  enum class DirectResolveSourceKind : uint32_t {
+    // Colour through its UNORM SRV (8_8_8_8, 2_10_10_10), 1x or 2x MSAA.
+    kColor,
+    // Colour through its integer ownership transfer SRV (k_32_FLOAT, k_16_16, k_16_16_FLOAT), 1x.
+    kColorUint,
+    // Depth and stencil through their SRVs (D24S8, D24FS8), 1x.
+    kDepth,
+    // Colour through its UNORM SRV (8_8_8_8, 2_10_10_10) for resolve_full_32bpp's copies (format
+    // conversion, exponent bias, the two samples of 2x MSAA averaged), 1x or 2x MSAA.
+    kColorFull,
+  };
   // Direct resolve: the render target to copy from instead of dumping to the EDRAM buffer, when
   // one render target owns the resolve's whole source span and the copy is one the direct shaders
-  // do (fast 32bpp, 8_8_8_8 or 2_10_10_10 at 1x or 2x MSAA); else nullptr. rt_tiles_out and
-  // rt_flags_out are the shader's xe_resolve_direct_rt_tiles / _flags.
+  // do (fast 32bpp: 8_8_8_8 or 2_10_10_10 at 1x or 2x MSAA, or at 1x k_32_FLOAT, k_16_16,
+  // k_16_16_FLOAT and depth); else nullptr. rt_tiles_out and rt_flags_out are the shader's
+  // xe_resolve_direct_rt_tiles / _flags, kind_out the shader family.
   D3D12RenderTarget* GetDirectResolveSource(const draw_util::ResolveInfo& resolve_info,
                                             draw_util::ResolveCopyShaderIndex copy_shader,
-                                            uint32_t& rt_tiles_out, uint32_t& rt_flags_out);
+                                            uint32_t& rt_tiles_out, uint32_t& rt_flags_out,
+                                            DirectResolveSourceKind& kind_out);
 
   // Writes contents of host render targets within rectangles from
   // ResolveInfo::GetCopyEdramTileSpan to edram_buffer_.
+  // native_layout: the plain 1x tile layout (a resolve whose sources are all 1x).
   bool DumpRenderTargets(uint32_t dump_base, uint32_t dump_row_length_used, uint32_t dump_rows,
-                         uint32_t dump_pitch);
+                         uint32_t dump_pitch, bool native_layout);
+
+  // gpu_native_resolves: why a resolve or a texture was not written natively.
+  enum class NativeResolveFallback : uint32_t {
+    kDepth,
+    kMsaa,
+    kExpBias,
+    kSwap,
+    kNoSource,
+    kMultipleSources,
+    kPartialSource,
+    kSourceFormat,
+    kDestFormat,
+    kDestArray,
+    kDestBaseAdjusted,
+    kEndian,
+    kHalfPixelFill,
+    kSourcePlacement,
+    kTextureIncompatible,
+    kTextureNotUpToDate,
+    kTextureReplacement,
+    kTextureOutside,
+    kTextureNoUAV,
+    kNoPipeline,
+    kDescriptors,
+    kCount,
+  };
+  static const char* const kNativeResolveFallbackNames[size_t(NativeResolveFallback::kCount)];
+  // gpu_native_resolves: the source render target and destination texture formats written.
+  enum class NativeResolvePair : uint32_t {
+    // Color k_16_16_16_16_FLOAT to k_16_16_16_16_FLOAT, copied or scaled by the exponent bias.
+    k16161616Float,
+    // Color k_16_16_FLOAT to k_16_16_FLOAT, copied.
+    k1616Float,
+    // Color k_2_10_10_10_FLOAT to k_16_16_16_16_FLOAT, scaled by the exponent bias.
+    k2101010FloatTo16161616Float,
+    // Color k_8_8_8_8 to k_8_8_8_8, copied or with red and blue swapped.
+    k8888,
+    // Color k_2_10_10_10 to k_2_10_10_10, copied or with red and blue swapped.
+    k2101010,
+    // Color k_32_FLOAT to k_32_FLOAT, copied.
+    k32Float,
+    // Depth kD24S8 to k_24_8.
+    kD24S8,
+    // Depth kD24FS8 to k_24_8_FLOAT.
+    kD24FS8,
+    kCount,
+  };
+  static const char* const kNativeResolvePairNames[size_t(NativeResolvePair::kCount)];
+  // Whether a host render target resolve copy may be written to the textures natively, counting
+  // the reason if not.
+  bool IsNativeResolveEligible(const draw_util::ResolveInfo& resolve_info);
+  // After DumpRenderTargets and MarkRangeAsResolved for the resolve, copies the resolved region
+  // from the source host render target into the texture cache textures viewing the destination
+  // that were up to date before the resolve, and marks them up to date. True if one of them holds
+  // the whole rectangle (a mirror for gpu_lazy_resolve_copies). unscaled: a 1x copy with resolution
+  // scaling (copy_native, the resolve info redone at 1x) from a 1x render target into the
+  // unscaled textures.
+  bool WriteResolveToTextures(const draw_util::ResolveInfo& resolve_info,
+                              D3D12TextureCache& texture_cache, bool unscaled);
+  void CountNativeResolveFallback(NativeResolveFallback reason, uint64_t count = 1) {
+    native_resolve_fallbacks_[size_t(reason)] += count;
+  }
+  // Logs the native resolve counts every few seconds.
+  void ReportNativeResolves();
 
   bool use_stencil_reference_output_ = false;
 
@@ -744,9 +844,48 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
       direct_resolve_pipelines_;
   // resolve_direct_fast_32bpp_{1x,2x}msaa, at the draw resolution scale and EDRAM size in use.
   ID3D12PipelineState* direct_resolve_fast_32bpp_pipelines_[2] = {};
+  // resolve_direct_fast_32bpp_1xmsaa_uint and _depth (the depth one with
+  // direct_resolve_root_signature_depth_: the stencil SRV in a fourth parameter).
+  ID3D12PipelineState* direct_resolve_fast_32bpp_uint_pipeline_ = nullptr;
+  ID3D12PipelineState* direct_resolve_fast_32bpp_depth_pipeline_ = nullptr;
+  // resolve_direct_full_32bpp_{1x,2x}msaa (the colour root signature).
+  ID3D12PipelineState* direct_resolve_full_32bpp_pipelines_[2] = {};
+  // gpu_lazy_resolve_copies: resolve_lazy_rebuild_32bpp_scaled (the colour root signature), handed
+  // to the texture cache, which rebuilds the skipped copies.
+  ID3D12PipelineState* lazy_rebuild_pipeline_ = nullptr;
+  // gpu_lazy_resolve_copies_unscaled: resolve_lazy_rebuild_32bpp, into shared memory.
+  ID3D12PipelineState* lazy_rebuild_unscaled_pipeline_ = nullptr;
+  // What became of the copies since the last report (every few seconds): at 1x (threshold), not a
+  // direct resolve, integer or depth, not k_8_8_8_8, not written natively, another setting,
+  // written without a texture holding the rectangle, waiting (skipped), made and verified.
+  enum class LazyOutcome : uint32_t {
+    kNative1x,
+    kNotDirect,
+    kKind,
+    kFormat,
+    kNotNative,
+    kOther,
+    kNoMirror,
+    kSkipped,
+    kVerified,
+    kCount,
+  };
+  std::array<uint64_t, size_t(LazyOutcome::kCount)> lazy_outcomes_ = {};
+  std::chrono::steady_clock::time_point lazy_outcomes_last_report_ =
+      std::chrono::steady_clock::now();
+  void CountLazyOutcome(LazyOutcome outcome);
   uint64_t direct_resolve_attempt_count_ = 0;
   uint64_t direct_resolve_success_count_ = 0;
   uint64_t direct_resolve_fallback_count_ = 0;
+
+  // gpu_native_resolves: textures written and fallbacks since the last report.
+  uint64_t native_resolve_written_ = 0;
+  // Of them, written although not up to date before (the resolve covered the texture).
+  uint64_t native_resolve_covered_ = 0;
+  std::array<uint64_t, size_t(NativeResolvePair::kCount)> native_resolve_written_pairs_ = {};
+  std::array<uint64_t, size_t(NativeResolveFallback::kCount)> native_resolve_fallbacks_ = {};
+  std::chrono::steady_clock::time_point native_resolve_last_report_ =
+      std::chrono::steady_clock::now();
   // direct_host_resolve_verify (a debug setting): a direct resolve copied both ways, the destination read
   // back after each, compared once the submission is done (the scene doesn't matter then).
   struct DirectResolveVerify {

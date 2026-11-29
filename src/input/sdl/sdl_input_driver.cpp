@@ -9,8 +9,11 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>
 #include <array>
+#include <chrono>
 #include <filesystem>
+#include <string>
 
 #include <rex/assert.h>
 #include <rex/chrono/clock.h>
@@ -29,6 +32,27 @@ namespace {
 
 // SDL clamps to SDL_MAX_RUMBLE_DURATION_MS, which is not a public constant.
 constexpr uint32_t kRumbleDurationMs = 0xFFFF;
+
+// A game's "controller_in_background" setting (when it defines one, e.g. skylanders-portal's F4 > Controller row) put
+// into this driver's SDL as SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS. The runtime library carries its own SDL, so a
+// hint the game sets in the copy linked into its exe never reaches this one (found 2026-11-18: with the setting on, a
+// real pad stopped in the background; with the hint in the environment, which both copies read, it worked). Called on
+// the UI thread before the gamepad subsystem starts and then at most once a second while events are pumped, so a
+// change in the game's menu takes effect at once. Read by name: the SDK doesn't define the setting itself.
+void ApplyBackgroundHint(bool force) {
+  static std::string last;
+  static auto next_check = std::chrono::steady_clock::time_point{};
+  const auto now = std::chrono::steady_clock::now();
+  if (!force && now < next_check) return;
+  if (force) last.clear();  // at the subsystem start always (code review 2026-11-18: a re-init would skip it)
+  next_check = now + std::chrono::seconds(1);
+  const std::string value = rex::cvar::GetFlagByName("controller_in_background");
+  if (value.empty() || value == last) return;
+  last = value;
+  const bool on = value == "true" || value == "1";
+  SDL_SetHint(SDL_HINT_JOYSTICK_ALLOW_BACKGROUND_EVENTS, on ? "1" : "0");
+  REXLOG_INFO("SDL: controller input in the background {}", on ? "on" : "off");
+}
 
 }  // namespace
 
@@ -88,7 +112,8 @@ void SDLInputDriver::OnWindowAvailable(rex::ui::Window* window) {
           },
           this);
 
-      // Initialize game controller subsystem
+      // Initialize game controller subsystem (the background hint first: SDL reads it when the subsystem starts)
+      ApplyBackgroundHint(true);
       if (!SDL_InitSubSystem(SDL_INIT_GAMEPAD)) {
         REXLOG_ERROR("SDL: Failed to init gamecontroller subsystem: {}", SDL_GetError());
         return;
@@ -127,6 +152,7 @@ void SDLInputDriver::OnClosing(rex::ui::UIEvent&) {
           [this]() { attached_window_->app_context().ExecutePendingFunctionsFromUIThread(); });
     }
     for (auto& controller : controllers_) {
+      LogStickReach(controller, true);
       SDL_CloseGamepad(controller.sdl);
     }
     controllers_.clear();
@@ -482,6 +508,7 @@ void SDLInputDriver::OnControllerDeviceRemovedLocked(const SDL_Event& event) {
     REXLOG_WARN("SDL OnControllerDeviceRemoved: Ignored. Unknown device.");
     return;
   }
+  LogStickReach(controllers_.at(*idx), true);
   SDL_CloseGamepad(controllers_.at(*idx).sdl);
   controllers_.erase(controllers_.begin() + static_cast<ptrdiff_t>(*idx));
 
@@ -499,14 +526,30 @@ void SDLInputDriver::OnControllerDeviceAxisMotionLocked(const SDL_Event& event) 
     // The pad can be removed between the event being posted and drained.
     return;
   }
-  auto& pad = controllers_.at(*idx).state.gamepad;
+  auto& controller = controllers_.at(*idx);
+  auto& pad = controller.state.gamepad;
   switch (event.gaxis.axis) {
     case SDL_GAMEPAD_AXIS_LEFTX:
-      pad.thumb_lx = event.gaxis.value;
+    case SDL_GAMEPAD_AXIS_LEFTY: {
+      if (event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX) {
+        pad.thumb_lx = event.gaxis.value;
+      } else {
+        pad.thumb_ly = ~event.gaxis.value;
+      }
+      // The reach each way: right/left from x, up/down from y (SDL: negative y is up).
+      const int32_t v = event.gaxis.value;
+      const size_t way = event.gaxis.axis == SDL_GAMEPAD_AXIS_LEFTX ? (v >= 0 ? 0 : 1) : (v < 0 ? 2 : 3);
+      const int32_t reach = v < 0 ? -v : v;
+      if (reach > controller.stick_reach[way]) {
+        controller.stick_reach[way] = reach;
+      }
+      // On every move while a reach is newer than the last line, not only when it grows: a growth inside the 20 s
+      // gap would otherwise never reach the log once the stick has found its edges (most do in the first seconds).
+      if (controller.stick_reach != controller.stick_reach_logged) {
+        LogStickReach(controller, false);
+      }
       break;
-    case SDL_GAMEPAD_AXIS_LEFTY:
-      pad.thumb_ly = ~event.gaxis.value;
-      break;
+    }
     case SDL_GAMEPAD_AXIS_RIGHTX:
       pad.thumb_rx = event.gaxis.value;
       break;
@@ -524,6 +567,35 @@ void SDLInputDriver::OnControllerDeviceAxisMotionLocked(const SDL_Event& event) 
       break;
   }
   controllers_.at(*idx).state_changed = true;
+}
+
+// How far the left stick has gone each way, as a percentage of full tilt (Core of Light #145: a Switch Pro controller
+// on Linux walked slowly in some directions, likely a stick that falls short of full tilt there, and nothing in the
+// log could say). A line once the stick has been pushed hard one way, then again when a way has grown by 5 % or more,
+// at most every 20 s and 12 times per controller (a growth held back by the 20 s is logged on a later move); and once
+// more, with whatever is new, when the controller goes away or the game closes. Reads nothing extra.
+void SDLInputDriver::LogStickReach(ControllerState& controller, bool force) {
+  constexpr int32_t kFull = 32767, kHard = 26000, kStep = 1638;
+  const auto& r = controller.stick_reach;
+  if (!force && controller.stick_reach_lines >= 12) return;
+  const int32_t most = std::max(std::max(r[0], r[1]), std::max(r[2], r[3]));
+  if (most < kHard) return;
+  if (force) {
+    if (r == controller.stick_reach_logged) return;
+  } else {
+    bool grown = false;
+    for (size_t i = 0; i < r.size(); ++i) grown |= r[i] >= controller.stick_reach_logged[i] + kStep;
+    if (!grown) return;
+  }
+  const uint64_t now = SDL_GetTicks();
+  if (!force && controller.stick_reach_lines > 0 && now - controller.stick_reach_logged_ms < 20000) return;
+  auto pct = [](int32_t v) { return std::min(100, int((int64_t(v) * 100 + kFull / 2) / kFull)); };
+  const char* name = controller.sdl ? SDL_GetGamepadName(controller.sdl) : nullptr;
+  REXLOG_INFO("SDL \"{}\": left stick reaches right {} %, left {} %, up {} %, down {} %", name ? name : "?",
+              pct(r[0]), pct(r[1]), pct(r[2]), pct(r[3]));
+  controller.stick_reach_logged = r;
+  controller.stick_reach_logged_ms = now;
+  ++controller.stick_reach_lines;
 }
 
 void SDLInputDriver::OnControllerDeviceButtonChangedLocked(const SDL_Event& event) {
@@ -676,6 +748,7 @@ void SDLInputDriver::QueueControllerUpdate() {
   sdl_pumpevents_queued_.compare_exchange_strong(is_queued, true);
   if (!is_queued) {
     attached_window_->app_context().CallInUIThread([this]() {
+      ApplyBackgroundHint(false);
       SDL_PumpEvents();
       sdl_pumpevents_queued_ = false;
     });

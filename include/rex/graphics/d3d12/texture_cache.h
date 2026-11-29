@@ -12,8 +12,15 @@
 #pragma once
 
 #include <array>
+#include <atomic>
+#include <condition_variable>
+#include <deque>
+#include <filesystem>
 #include <functional>
 #include <memory>
+#include <mutex>
+#include <string>
+#include <thread>
 #include <unordered_map>
 #include <utility>
 #include <vector>
@@ -153,6 +160,157 @@ class D3D12TextureCache final : public TextureCache {
     GetCurrentScaledResolveBuffer().SetUAVBarrierPending();
   }
 
+  // gpu_native_resolves: how the source is written into the textures.
+  enum class NativeResolveMode : uint32_t {
+    // The values of the native_resolve.cs.hlsl modes.
+    // out = in * scale.
+    kScale,
+    // out = in.bgra.
+    kSwapRedBlue,
+    // out.r = depth.
+    kDepthToRed,
+    // CopyTextureRegion.
+    kCopy,
+  };
+  // gpu_native_resolves: a resolve rectangle to copy from a host render target straight into the
+  // textures viewing the resolve destination. Coordinates and sizes are in guest pixels, unscaled.
+  struct NativeResolveWrite {
+    // Physical 4 KB page of the texture base the destination coordinates are relative to.
+    uint32_t base_page;
+    xenos::TextureFormat format;
+    // In TextureKey::pitch units (32 texels).
+    uint32_t pitch;
+    xenos::Endian endianness;
+    // Subresource 0 is read. With kCopy, the format must be in the same typeless family as the
+    // textures'.
+    ID3D12Resource* source;
+    uint32_t source_x;
+    uint32_t source_y;
+    uint32_t dest_x;
+    uint32_t dest_y;
+    uint32_t width;
+    uint32_t height;
+    NativeResolveMode mode = NativeResolveMode::kCopy;
+    // A multisampled source (shader modes only, native_resolve_ms_cs): bits 0-1 the number of host
+    // samples read per pixel (1, or 2 averaged), bits 4-5 and 6-7 their indices, bits 8-9 how two
+    // are averaged (0 float, 1 k_8_8_8_8 and 2 k_2_10_10_10 as the resolve shaders do it).
+    // 0: single-sampled.
+    uint32_t source_samples = 0;
+    // kScale multiplier.
+    float scale = 1.0f;
+    // Shader modes: resolution-scaled host pixel columns / rows at the left / top of the rectangle
+    // taken from the first column / row after them - the half-pixel offset gap fill of the resolve
+    // shaders (ResolveEdramInfo::fill_half_pixel_offset).
+    uint32_t fill_x = 0;
+    uint32_t fill_y = 0;
+    // Shader modes: the non-shader-visible SRV of the source to copy if source_srv_format is
+    // DXGI_FORMAT_UNKNOWN, otherwise a 2D source SRV with source_srv_format is created.
+    D3D12_CPU_DESCRIPTOR_HANDLE source_srv = {};
+    DXGI_FORMAT source_srv_format = DXGI_FORMAT_UNKNOWN;
+    // Shader modes: the format of the UAV of the textures.
+    DXGI_FORMAT dest_uav_format = DXGI_FORMAT_UNKNOWN;
+    // With resolution scaling, a 1x copy (draw_resolution_scale_threshold) from a 1x render target:
+    // the source pixels and the textures (unscaled ones) are guest pixels.
+    bool unscaled = false;
+  };
+  struct NativeResolveWriteCounts {
+    uint32_t written = 0;
+    uint32_t incompatible = 0;
+    uint32_t not_up_to_date = 0;
+    uint32_t replacement = 0;
+    uint32_t outside = 0;
+    // Written although not up to date before, as the resolve covered the whole texture.
+    uint32_t covered = 0;
+    // Shader modes: the texture was created without D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.
+    uint32_t no_uav = 0;
+    // Shader modes: native_resolve_cs pipeline not created.
+    uint32_t no_pipeline = 0;
+    // Shader modes: failed to get the one-use descriptors.
+    uint32_t descriptors = 0;
+    // gpu_lazy_resolve_copies: a written texture contains the whole rectangle, so it mirrors the
+    // destination memory there (kept as the mirror for AddLazyResolveCopy).
+    bool mirror = false;
+  };
+  // Writes the rectangle into every texture at write.base_page that is a single-level unsigned 2D
+  // tiled texture with the format, pitch and endianness of the resolve, matching resolution
+  // scaling, and up to date before the resolve (CaptureUpToDateBeforeResolve), then marks those
+  // up to date. source_state is the current state of the source, updated if it's transitioned.
+  // kCopy uses CopyTextureRegion, the other modes native_resolve_cs.
+  void WriteNativeResolveToTextures(const NativeResolveWrite& write,
+                                    D3D12_RESOURCE_STATES& source_state,
+                                    NativeResolveWriteCounts& counts);
+
+  // gpu_lazy_resolve_copies: a direct colour resolve whose rectangle a natively written texture
+  // contains completely (the mirror: same base, pitch, format and endianness as the destination,
+  // so it holds what the copy would write) skips its copy into the scaled resolve memory. The
+  // memory is rebuilt from the mirror (resolve_lazy_rebuild_32bpp, the copy's dispatch with the
+  // mirror as the source) before anything reads it: a scaled texture load overlapping it, a resolve
+  // readback, another resolve partly overlapping it. A later resolve covering the same rectangle of
+  // the same surface makes it moot. The mirror stays in the cache while the copy is pending.
+  struct LazyResolveCopy {
+    // The surface and the rectangle (guest pixels, unscaled, relative to dest_base).
+    uint32_t dest_base = 0;
+    uint32_t pitch = 0;
+    xenos::TextureFormat format = xenos::TextureFormat::k_8_8_8_8;
+    xenos::Endian endianness = xenos::Endian::kNone;
+    uint32_t rect_x = 0, rect_y = 0, rect_width = 0, rect_height = 0;
+    // The range the copy would have written, and the length to make current from dest_base (as
+    // the copy does).
+    uint32_t extent_start = 0, extent_length = 0, current_length = 0;
+    // The rebuild's root constants: the copy's dest_relative constants, then 0 and the packing.
+    std::array<uint32_t, 8> root_constants = {};
+    uint32_t root_constant_count = 0;
+    uint32_t group_count_x = 0, group_count_y = 0;
+    // The integer view of the mirror the rebuild reads (R8G8B8A8_UINT for k_8_8_8_8).
+    DXGI_FORMAT srv_format = DXGI_FORMAT_UNKNOWN;
+    // gpu_lazy_resolve_copies_unscaled: a copy into shared memory (scale 1, or a 1x copy under
+    // draw_resolution_scale_threshold): the constants are the copy's full ones (dest_base too),
+    // the rebuild writes shared memory, and it waits for SharedMemory::RequestRanges (every
+    // reader of shared memory asks for its ranges first) instead of scaled texture loads.
+    bool unscaled = false;
+    // Same kind, same surface and this rectangle containing the other's.
+    bool Covers(const LazyResolveCopy& other) const {
+      return unscaled == other.unscaled && dest_base == other.dest_base && pitch == other.pitch &&
+             format == other.format && endianness == other.endianness && rect_x <= other.rect_x &&
+             rect_y <= other.rect_y && rect_x + rect_width >= other.rect_x + other.rect_width &&
+             rect_y + rect_height >= other.rect_y + other.rect_height;
+    }
+  };
+  // The rebuild pipelines (into the scaled resolve memory, into shared memory) and their root
+  // signature (the direct resolve colour one), owned by the render target cache.
+  void SetLazyResolveRebuild(ID3D12RootSignature* root_signature, ID3D12PipelineState* pipeline,
+                             ID3D12PipelineState* pipeline_unscaled) {
+    lazy_rebuild_root_signature_ = root_signature;
+    lazy_rebuild_pipeline_ = pipeline;
+    lazy_rebuild_unscaled_pipeline_ = pipeline_unscaled;
+  }
+  bool IsLazyResolveRebuildAvailable(bool unscaled = false) const {
+    return lazy_rebuild_root_signature_ &&
+           (unscaled ? lazy_rebuild_unscaled_pipeline_ != nullptr
+                     : lazy_rebuild_pipeline_ != nullptr && IsDrawResolutionScaled());
+  }
+  bool HasLazyResolveCopies() const { return !lazy_resolve_copies_.empty(); }
+  bool HasUnscaledLazyResolveCopies() const { return lazy_unscaled_pending_ != 0; }
+  // Before a resolve writes its destination (resolve: its surface, rectangle and extent): rebuilds
+  // the pending copies its extent overlaps, except those it covers completely, which are dropped.
+  void PrepareLazyResolveCopiesForResolve(const LazyResolveCopy& resolve);
+  // After WriteNativeResolveToTextures reported a mirror: the copy stays pending instead of being
+  // made. False if the mirror is gone (the copy must be made then).
+  bool AddLazyResolveCopy(const LazyResolveCopy& copy);
+  // Which pending copies MaterializeLazyResolveCopies looks at.
+  enum LazyResolveKinds : uint32_t {
+    kLazyResolveScaled = 1,
+    kLazyResolveUnscaled = 2,
+    kLazyResolveAll = 3,
+  };
+  // Rebuilds the pending copies of the kinds overlapping the range (before something reads it).
+  void MaterializeLazyResolveCopies(uint32_t start, uint32_t length,
+                                    uint32_t kinds = kLazyResolveAll);
+  // gpu_lazy_resolve_copies_verify: the rebuild of a copy that was made anyway, from the mirror
+  // WriteNativeResolveToTextures reported last, over the copy's result (the caller reads the
+  // destination back before and after).
+  bool RebuildFromLastMirror(const LazyResolveCopy& copy);
+
   // Returns the ID3D12Resource of the front buffer texture (in
   // NON_PIXEL_SHADER_RESOURCE state), or nullptr in case of failure, and writes
   // the description of its SRV. May call LoadTextureData, so the same
@@ -183,7 +341,50 @@ class D3D12TextureCache final : public TextureCache {
   // DDS named by its content hash, and/or puts <hash>.dds from the replacement folder in its
   // place. True when it was replaced (nothing else to load then).
   class D3D12Texture;
-  bool DumpOrReplaceTexture(D3D12Texture& texture);
+  // probe_hash: only works out the hash of the guest's current data for the texture (true when
+  // it could), without dumping or replacing anything.
+  bool DumpOrReplaceTexture(D3D12Texture& texture, uint64_t* probe_hash = nullptr);
+  // Resources a reverted replacement left behind: frames under way may still use them, so they
+  // are released once the submission they were retired in has completed.
+  std::deque<std::pair<uint64_t, Microsoft::WRL::ComPtr<ID3D12Resource>>> retired_replacements_;
+  void ReleaseRetiredReplacements();
+  // A replacement file to load (or a texture patch to run on the guest's data), and what came
+  // of it.
+  struct ReplacementJob {
+    TextureKey key;
+    std::filesystem::path path;
+    // texture_patch.h: the top level as the dump has it, for the patch of `hash`.
+    std::vector<uint8_t> patch_source;
+    uint64_t hash = 0;
+    D3D12_RESOURCE_DESC desc;
+    int family = -1;
+    uint32_t width = 0, height = 0;
+    std::string name;
+  };
+  struct ReplacementResult {
+    TextureKey key;
+    Microsoft::WRL::ComPtr<ID3D12Resource> resource, upload;
+    std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, 16> layouts;
+    std::string name;
+    uint32_t guest_width = 0, guest_height = 0, width = 0, height = 0, mips = 0;
+    uint64_t make_us = 0;
+    // The hash of the guest data this was made for (a texture may get other data meanwhile).
+    uint64_t hash = 0;
+  };
+  bool MakeReplacement(const ReplacementJob& job, ReplacementResult& out) const;
+  void ApplyReplacement(D3D12Texture& texture, ReplacementResult& result, bool in_use);
+  // texture_replace_async: workers make the resources, BeginFrame puts them in.
+  void QueueReplacement(ReplacementJob job);
+  void ReplacementWorker();
+  void ApplyReadyReplacements();
+  void StopReplacementWorkers();
+  std::mutex replacement_mutex_;
+  std::condition_variable replacement_wake_;
+  std::deque<ReplacementJob> replacement_jobs_;
+  std::vector<ReplacementResult> replacement_results_;
+  std::atomic<bool> replacement_results_ready_{false};
+  bool replacement_stop_ = false;
+  std::vector<std::thread> replacement_workers_;
   static constexpr uint32_t kLoadGuestXThreadsPerGroupLog2 = 2;
   static constexpr uint32_t kLoadGuestYBlocksPerGroupLog2 = 5;
 
@@ -275,17 +476,30 @@ class D3D12TextureCache final : public TextureCache {
 
     // A replacement from texture_replace_dir (its own size and mip count) in place of the
     // resource made for the guest texture; the guest's data isn't loaded into it any more.
-    // `upload` holds the replacement's data until the texture goes.
+    // `upload` holds the replacement's data until the texture goes. in_use: frames under way may
+    // draw with the old resource and descriptors, so they stay until the texture goes too.
     void SetReplacement(Microsoft::WRL::ComPtr<ID3D12Resource> resource,
                         D3D12_RESOURCE_STATES state, Microsoft::WRL::ComPtr<ID3D12Resource> upload,
-                        uint32_t mip_levels);
+                        uint32_t mip_levels, bool in_use);
     uint32_t replaced_mip_levels() const { return replaced_mip_levels_; }
-    // Looked at once for texture_dump_dir / texture_replace_dir (on its first load).
+    // Looked at once for texture_dump_dir / texture_replace_dir (on its first load, and again when
+    // the guest wrote other data to the texture's memory).
     bool files_checked = false;
+    // The hash of the guest data that check was made for.
+    uint64_t checked_hash = 0;
+    bool checked_hash_valid = false;
+    // Puts the resource made for the guest texture back (the guest wrote other data into the
+    // texture's memory, which the replacement doesn't fit). The replacement's resources go to
+    // `retired`, as frames under way may still use them. False if it couldn't be made.
+    bool RevertReplacement(std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& retired);
 
    private:
+    D3D12_RESOURCE_DESC unreplaced_desc_ = {};
+    bool has_unreplaced_desc_ = false;
     uint32_t replaced_mip_levels_ = 0;
     Microsoft::WRL::ComPtr<ID3D12Resource> replacement_upload_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> replaced_original_;
+    std::vector<uint32_t> retired_srv_descriptors_;
     Microsoft::WRL::ComPtr<ID3D12Resource> resource_;
     D3D12_RESOURCE_STATES resource_state_;
     std::unique_ptr<D3D12Texture> texture_3d_as_2d_;
@@ -479,6 +693,22 @@ class D3D12TextureCache final : public TextureCache {
   // Load pipelines for resolution-scaled resolve targets.
   std::array<Microsoft::WRL::ComPtr<ID3D12PipelineState>, kLoadShaderCount> load_pipelines_scaled_;
 
+  // gpu_native_resolves: native_resolve_cs, created only with the cvar enabled.
+  // Root parameter 0 - NativeResolveConstants, 1 - source SRV table, 2 - destination UAV table.
+  struct NativeResolveConstants {
+    uint32_t mode;
+    float scale;
+    int32_t source_offset[2];
+    int32_t dest_offset[2];
+    uint32_t size[2];
+    uint32_t fill[2];
+    uint32_t samples;  // NativeResolveWrite::source_samples
+  };
+  Microsoft::WRL::ComPtr<ID3D12RootSignature> native_resolve_root_signature_;
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> native_resolve_pipeline_;
+  // The same with a multisampled source (native_resolve_ms.cs.hlsl), same root signature.
+  Microsoft::WRL::ComPtr<ID3D12PipelineState> native_resolve_ms_pipeline_;
+
   std::vector<SRVDescriptorCachePage> srv_descriptor_cache_;
   uint32_t srv_descriptor_cache_allocated_;
   // Indices of cached descriptors used by deleted textures, for reuse.
@@ -556,6 +786,44 @@ class D3D12TextureCache final : public TextureCache {
   // Range used in the last successful MakeScaledResolveRangeCurrent call.
   uint64_t scaled_resolve_current_range_start_scaled_;
   uint64_t scaled_resolve_current_range_length_scaled_;
+
+  // gpu_lazy_resolve_copies (see LazyResolveCopy): the pending copies with their mirrors, kept in
+  // the cache by marking them used every submission.
+  struct PendingLazyResolveCopy {
+    LazyResolveCopy copy;
+    D3D12Texture* mirror;
+  };
+  std::vector<PendingLazyResolveCopy> lazy_resolve_copies_;
+  // The mirror of the last WriteNativeResolveToTextures call, if it found one.
+  D3D12Texture* last_native_resolve_mirror_ = nullptr;
+  // Owned by the render target cache.
+  ID3D12RootSignature* lazy_rebuild_root_signature_ = nullptr;
+  ID3D12PipelineState* lazy_rebuild_pipeline_ = nullptr;
+  ID3D12PipelineState* lazy_rebuild_unscaled_pipeline_ = nullptr;
+  // How many of lazy_resolve_copies_ are unscaled (the RequestRanges hook returns at once if 0),
+  // and the range their extents span (the hook and the draws' vertex buffers check it first).
+  uint32_t lazy_unscaled_pending_ = 0;
+  uint32_t lazy_unscaled_start_ = UINT32_MAX;
+  uint32_t lazy_unscaled_end_ = 0;
+  // Counts since the last report (every few seconds).
+  uint64_t lazy_skipped_ = 0;
+  uint64_t lazy_skipped_unscaled_ = 0;
+  uint64_t lazy_rebuilt_ = 0;
+  uint64_t lazy_dropped_ = 0;
+  uint64_t lazy_failed_ = 0;
+  // Unscaled copies a reader asked for while the hook was suppressed (should stay 0: the draw
+  // writes them before; one would mean a reader the draw doesn't know of).
+  uint64_t lazy_late_ = 0;
+  uint64_t lazy_last_report_ms_ = 0;
+  // Dispatches the copy's rebuild from the mirror into the scaled resolve memory, or into shared
+  // memory for an unscaled one.
+  bool RebuildLazyResolveCopy(const LazyResolveCopy& copy, D3D12Texture& mirror);
+  // Removes pending copy i (keeping lazy_unscaled_pending_).
+  void EraseLazyResolveCopy(size_t i);
+  // SharedMemory's before-request hook: the unscaled pending copies overlapping the ranges.
+  static void BeforeSharedMemoryRequest(void* context, const std::pair<uint32_t, uint32_t>* ranges,
+                                        size_t count, bool suppressed);
+  void ReportLazyResolveCopies();
 };
 
 }  // namespace rex::graphics::d3d12

@@ -19,6 +19,7 @@
 #include <filesystem>
 #include <fstream>
 #include <iterator>
+#include <set>
 #include <memory>
 #include <mutex>
 #include <string>
@@ -40,6 +41,7 @@
 #include <rex/graphics/flags.h>
 #include <rex/graphics/pipeline/texture/info.h>
 #include <rex/graphics/pipeline/texture/util.h>
+#include <rex/graphics/texture_patch.h>
 #include <rex/graphics/xenos.h>
 #include <rex/logging.h>
 #include <rex/perf/counter.h>
@@ -52,6 +54,10 @@ REXCVAR_DEFINE_STRING(texture_dump_dir, "", "GPU/D3D12",
                       "top level as a DDS named by the hash of its content, into this folder (once "
                       "each), to make replacements from; empty = off")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(texture_replace_async, true, "GPU/D3D12",
+                    "Load replacement textures on worker threads: the game's own texture shows until "
+                    "the file is ready, instead of the game waiting for every file");
+
 REXCVAR_DEFINE_STRING(texture_replace_dir, "", "GPU/D3D12",
                       "Load <hash>.dds from this folder in place of the game's texture of that "
                       "content (the names texture_dump_dir gives): the same block format, any size "
@@ -62,6 +68,8 @@ namespace rex::graphics::d3d12 {
 
 // Generated with `xb buildshaders`.
 namespace shaders {
+#include "../shaders/bytecode/d3d12_5_1/native_resolve_cs.h"
+#include "../shaders/bytecode/d3d12_5_1/native_resolve_ms_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/texture_load_128bpb_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/texture_load_128bpb_scaled_cs.h"
 #include "../shaders/bytecode/d3d12_5_1/texture_load_16bpb_cs.h"
@@ -270,7 +278,8 @@ const D3D12TextureCache::HostFormat D3D12TextureCache::host_formats_[64] = {
      kLoadShaderIndexUnknown, false, DXGI_FORMAT_UNKNOWN, kLoadShaderIndexUnknown,
      xenos::XE_GPU_TEXTURE_SWIZZLE_RGBA},
     // k_32_FLOAT
-    {DXGI_FORMAT_R32_FLOAT, DXGI_FORMAT_R32_FLOAT, kLoadShaderIndex32bpb, DXGI_FORMAT_R32_FLOAT,
+    // Typeless for gpu_lazy_resolve_copies (the rebuild reads the bits through an R32_UINT view).
+    {DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_FLOAT, kLoadShaderIndex32bpb, DXGI_FORMAT_R32_FLOAT,
      kLoadShaderIndexUnknown, false, DXGI_FORMAT_UNKNOWN, kLoadShaderIndexUnknown,
      xenos::XE_GPU_TEXTURE_SWIZZLE_RRRR},
     // k_32_32_FLOAT
@@ -400,6 +409,8 @@ D3D12TextureCache::D3D12TextureCache(const RegisterFile& register_file,
       bindless_resources_used_(bindless_resources_used) {}
 
 D3D12TextureCache::~D3D12TextureCache() {
+  shared_memory().SetBeforeRequestHook(nullptr, nullptr);
+  StopReplacementWorkers();
   // While the texture descriptor cache still exists (referenced by
   // ~D3D12Texture), destroy all textures.
   DestroyAllTextures(true);
@@ -617,6 +628,62 @@ bool D3D12TextureCache::Initialize() {
     }
   }
 
+  // gpu_native_resolves: the resolve writes that are not plain copies. Native resolves of those
+  // fall back to reloading from memory if this fails.
+  if (REXCVAR_GET(gpu_native_resolves)) {
+    D3D12_ROOT_PARAMETER native_resolve_root_parameters[3];
+    native_resolve_root_parameters[0].ParameterType = D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS;
+    native_resolve_root_parameters[0].Constants.ShaderRegister = 0;
+    native_resolve_root_parameters[0].Constants.RegisterSpace = 0;
+    native_resolve_root_parameters[0].Constants.Num32BitValues =
+        sizeof(NativeResolveConstants) / sizeof(uint32_t);
+    native_resolve_root_parameters[0].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_DESCRIPTOR_RANGE native_resolve_source_range;
+    native_resolve_source_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_SRV;
+    native_resolve_source_range.NumDescriptors = 1;
+    native_resolve_source_range.BaseShaderRegister = 0;
+    native_resolve_source_range.RegisterSpace = 0;
+    native_resolve_source_range.OffsetInDescriptorsFromTableStart = 0;
+    native_resolve_root_parameters[1].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    native_resolve_root_parameters[1].DescriptorTable.NumDescriptorRanges = 1;
+    native_resolve_root_parameters[1].DescriptorTable.pDescriptorRanges =
+        &native_resolve_source_range;
+    native_resolve_root_parameters[1].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_DESCRIPTOR_RANGE native_resolve_dest_range;
+    native_resolve_dest_range.RangeType = D3D12_DESCRIPTOR_RANGE_TYPE_UAV;
+    native_resolve_dest_range.NumDescriptors = 1;
+    native_resolve_dest_range.BaseShaderRegister = 0;
+    native_resolve_dest_range.RegisterSpace = 0;
+    native_resolve_dest_range.OffsetInDescriptorsFromTableStart = 0;
+    native_resolve_root_parameters[2].ParameterType = D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE;
+    native_resolve_root_parameters[2].DescriptorTable.NumDescriptorRanges = 1;
+    native_resolve_root_parameters[2].DescriptorTable.pDescriptorRanges = &native_resolve_dest_range;
+    native_resolve_root_parameters[2].ShaderVisibility = D3D12_SHADER_VISIBILITY_ALL;
+    D3D12_ROOT_SIGNATURE_DESC native_resolve_root_signature_desc;
+    native_resolve_root_signature_desc.NumParameters =
+        UINT(rex::countof(native_resolve_root_parameters));
+    native_resolve_root_signature_desc.pParameters = native_resolve_root_parameters;
+    native_resolve_root_signature_desc.NumStaticSamplers = 0;
+    native_resolve_root_signature_desc.pStaticSamplers = nullptr;
+    native_resolve_root_signature_desc.Flags = D3D12_ROOT_SIGNATURE_FLAG_NONE;
+    *(native_resolve_root_signature_.ReleaseAndGetAddressOf()) =
+        ui::d3d12::util::CreateRootSignature(provider, native_resolve_root_signature_desc);
+    if (native_resolve_root_signature_) {
+      *(native_resolve_pipeline_.ReleaseAndGetAddressOf()) = ui::d3d12::util::CreateComputePipeline(
+          device, shaders::native_resolve_cs, sizeof(shaders::native_resolve_cs),
+          native_resolve_root_signature_.Get());
+      *(native_resolve_ms_pipeline_.ReleaseAndGetAddressOf()) = ui::d3d12::util::CreateComputePipeline(
+          device, shaders::native_resolve_ms_cs, sizeof(shaders::native_resolve_ms_cs),
+          native_resolve_root_signature_.Get());
+    }
+    if (!native_resolve_root_signature_ || !native_resolve_pipeline_) {
+      native_resolve_pipeline_.Reset();
+      native_resolve_ms_pipeline_.Reset();
+      native_resolve_root_signature_.Reset();
+      REXGPU_WARN("D3D12TextureCache: Failed to create the native resolve pipeline");
+    }
+  }
+
   srv_descriptor_cache_allocated_ = 0;
 
   // Create a heap with null SRV descriptors, since it's faster to copy a
@@ -668,10 +735,24 @@ bool D3D12TextureCache::Initialize() {
       provider.OffsetViewDescriptor(null_srv_descriptor_heap_start_,
                                     uint32_t(NullSRVDescriptorIndex::kCube)));
 
+  // gpu_lazy_resolve_copies_unscaled: every reader of shared memory requests its ranges first.
+  shared_memory().SetBeforeRequestHook(BeforeSharedMemoryRequest, this);
+
   return true;
 }
 
 void D3D12TextureCache::ClearCache() {
+  // The mirrors are destroyed with the rest: their pending copies can't be rebuilt any more (the
+  // textures reload from memory, as after any cache clear).
+  if (!lazy_resolve_copies_.empty()) {
+    REXGPU_WARN("LAZYRESOLVE: {} pending copies dropped with the texture cache",
+                lazy_resolve_copies_.size());
+    lazy_resolve_copies_.clear();
+    lazy_unscaled_pending_ = 0;
+    lazy_unscaled_start_ = UINT32_MAX;
+    lazy_unscaled_end_ = 0;
+  }
+  last_native_resolve_mirror_ = nullptr;
   TextureCache::ClearCache();
 
   // Clear texture descriptor cache.
@@ -682,6 +763,12 @@ void D3D12TextureCache::ClearCache() {
 
 void D3D12TextureCache::BeginSubmission(uint64_t new_submission_index) {
   TextureCache::BeginSubmission(new_submission_index);
+
+  // gpu_lazy_resolve_copies: the mirrors of pending copies stay in the cache (the memory limit only
+  // destroys textures unused since a completed submission).
+  for (PendingLazyResolveCopy& pending : lazy_resolve_copies_) {
+    pending.mirror->MarkAsUsed();
+  }
 
   // ExecuteCommandLists is a full UAV and aliasing barrier.
   if (IsDrawResolutionScaled()) {
@@ -699,6 +786,8 @@ void D3D12TextureCache::BeginSubmission(uint64_t new_submission_index) {
 
 void D3D12TextureCache::BeginFrame() {
   TextureCache::BeginFrame();
+  ReleaseRetiredReplacements();
+  ApplyReadyReplacements();
 
   std::memset(unsupported_format_features_used_, 0, sizeof(unsupported_format_features_used_));
 }
@@ -1363,6 +1452,474 @@ void D3D12TextureCache::TransitionCurrentScaledResolveRange(D3D12_RESOURCE_STATE
                                            new_state);
 }
 
+void D3D12TextureCache::WriteNativeResolveToTextures(const NativeResolveWrite& write,
+                                                     D3D12_RESOURCE_STATES& source_state,
+                                                     NativeResolveWriteCounts& counts) {
+  last_native_resolve_mirror_ = nullptr;
+  if (!write.source || !write.width || !write.height) {
+    return;
+  }
+  const bool scaled = IsDrawResolutionScaled() && !write.unscaled;
+  const uint32_t scale_x = scaled ? draw_resolution_scale_x() : 1;
+  const uint32_t scale_y = scaled ? draw_resolution_scale_y() : 1;
+  // gpu_lazy_resolve_copies: a written texture containing the whole rectangle mirrors the
+  // destination memory there. The rectangle is rounded up to 8 pixels (1040x620 resolves as
+  // 1040x624): up to 7 more columns and rows than the texture are its padding, which the rebuild
+  // leaves out.
+  auto note_mirror = [&](D3D12Texture& texture) {
+    const TextureKey& key = texture.key();
+    if (!counts.mirror && write.dest_x < key.GetWidth() && write.dest_y < key.GetHeight() &&
+        write.dest_x + write.width < key.GetWidth() + 8 &&
+        write.dest_y + write.height < key.GetHeight() + 8) {
+      counts.mirror = true;
+      last_native_resolve_mirror_ = &texture;
+    }
+  };
+  ForEachTextureAtBasePage(write.base_page, [&](Texture& texture) {
+    const TextureKey& key = texture.key();
+    if (!key.tiled || key.dimension != xenos::DataDimension::k2DOrStacked ||
+        key.depth_or_array_size_minus_1 != 0 || key.mip_max_level != 0 || IsBaseInPackedMipTail(key) ||
+        key.signed_separate || key.format != write.format || key.pitch != write.pitch ||
+        key.endianness != write.endianness || bool(key.scaled_resolve) != scaled ||
+        texture.GetGuestMipsSize() != 0) {
+      ++counts.incompatible;
+      if (REXCVAR_GET(gpu_texture_load_report)) {
+        // Each kind once (a debug report): what the texture is against what the resolve wrote.
+        static std::set<uint64_t> logged;
+        const uint64_t kind = uint64_t(key.format) | (uint64_t(write.format) << 6) |
+                              (uint64_t(key.pitch) << 12) | (uint64_t(write.pitch) << 21) |
+                              (uint64_t(key.mip_max_level) << 30) | (uint64_t(key.dimension) << 34) |
+                              (uint64_t(key.tiled) << 36) | (uint64_t(key.packed_mips) << 37) |
+                              (uint64_t(key.endianness) << 38) | (uint64_t(write.endianness) << 40) |
+                              (uint64_t(key.scaled_resolve) << 42) |
+                              (uint64_t(key.depth_or_array_size_minus_1 != 0) << 43) |
+                              (uint64_t(key.signed_separate) << 44) |
+                              (uint64_t(texture.GetGuestMipsSize() != 0) << 45);
+        if (logged.size() < 64 && logged.insert(kind).second) {
+          REXGPU_INFO(
+              "NATIVERESOLVE incompatible: texture format {} {}x{} pitch {} mips {} dim {} tiled {} "
+              "packed {} endian {} scaled {} array {} signed {} guest mips {}; resolve format {} pitch {} "
+              "endian {} {}x{}",
+              uint32_t(key.format), key.GetWidth(), key.GetHeight(), uint32_t(key.pitch),
+              uint32_t(key.mip_max_level), uint32_t(key.dimension), uint32_t(key.tiled),
+              uint32_t(key.packed_mips), uint32_t(key.endianness), uint32_t(key.scaled_resolve),
+              key.depth_or_array_size_minus_1, uint32_t(key.signed_separate),
+              texture.GetGuestMipsSize(), uint32_t(write.format), write.pitch,
+              uint32_t(write.endianness), write.width, write.height);
+        }
+      }
+      return;
+    }
+    uint32_t texture_width = key.GetWidth();
+    uint32_t texture_height = key.GetHeight();
+    // A texture the resolve covers completely gets all its texels from it: what it held before
+    // doesn't matter, so it may be written even if it wasn't up to date (memory resolved into with
+    // two formats in a frame outdates each format's texture every time).
+    const bool covered = !write.dest_x && !write.dest_y && write.width >= texture_width &&
+                         write.height >= texture_height;
+    if (!texture.base_up_to_date_before_resolve() && !covered) {
+      ++counts.not_up_to_date;
+      return;
+    }
+    auto& d3d12_texture = static_cast<D3D12Texture&>(texture);
+    // Sampling goes to the replacement resource, and the reload decides whether to keep it.
+    if (d3d12_texture.replaced_mip_levels() || !d3d12_texture.resource()) {
+      ++counts.replacement;
+      return;
+    }
+    if (write.dest_x >= texture_width || write.dest_y >= texture_height) {
+      ++counts.outside;
+      return;
+    }
+    if (!texture.base_up_to_date_before_resolve()) {
+      ++counts.covered;
+    }
+    uint32_t width = std::min(write.width, texture_width - write.dest_x);
+    uint32_t height = std::min(write.height, texture_height - write.dest_y);
+    ID3D12Resource* texture_resource = d3d12_texture.resource();
+
+    if (write.mode != NativeResolveMode::kCopy) {
+      ID3D12PipelineState* pipeline =
+          write.source_samples ? native_resolve_ms_pipeline_.Get() : native_resolve_pipeline_.Get();
+      if (!pipeline) {
+        ++counts.no_pipeline;
+        return;
+      }
+      // Created before gpu_native_resolves was enabled, or not matching the CreateTexture
+      // conditions.
+      if (!(texture_resource->GetDesc().Flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)) {
+        ++counts.no_uav;
+        return;
+      }
+      ui::d3d12::util::DescriptorCpuGpuHandlePair descriptors[2];
+      if (!command_processor_.RequestOneUseSingleViewDescriptors(
+              uint32_t(rex::countof(descriptors)), descriptors)) {
+        ++counts.descriptors;
+        return;
+      }
+      ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
+      if (write.source_srv_format == DXGI_FORMAT_UNKNOWN) {
+        device->CopyDescriptorsSimple(1, descriptors[0].first, write.source_srv,
+                                      D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV);
+      } else {
+        D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc;
+        srv_desc.Format = write.source_srv_format;
+        srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        if (write.source_samples) {
+          srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2DMS;
+          srv_desc.Texture2DMS.UnusedField_NothingToDefine = 0;
+        } else {
+          srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+          srv_desc.Texture2D.MostDetailedMip = 0;
+          srv_desc.Texture2D.MipLevels = 1;
+          srv_desc.Texture2D.PlaneSlice = 0;
+          srv_desc.Texture2D.ResourceMinLODClamp = 0.0f;
+        }
+        device->CreateShaderResourceView(write.source, &srv_desc, descriptors[0].first);
+      }
+      D3D12_UNORDERED_ACCESS_VIEW_DESC uav_desc;
+      uav_desc.Format = write.dest_uav_format;
+      uav_desc.ViewDimension = D3D12_UAV_DIMENSION_TEXTURE2D;
+      uav_desc.Texture2D.MipSlice = 0;
+      uav_desc.Texture2D.PlaneSlice = 0;
+      device->CreateUnorderedAccessView(texture_resource, nullptr, &uav_desc,
+                                        descriptors[1].first);
+
+      // Referenced by the command list now.
+      texture.MarkAsUsed();
+      command_processor_.PushTransitionBarrier(write.source, source_state,
+                                               D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+      source_state = D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+      D3D12_RESOURCE_STATES texture_state =
+          d3d12_texture.SetResourceState(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      command_processor_.PushTransitionBarrier(texture_resource, texture_state,
+                                               D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+      command_processor_.SubmitBarriers();
+
+      DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+      command_processor_.SetExternalPipeline(pipeline);
+      command_list.D3DSetComputeRootSignature(native_resolve_root_signature_.Get());
+      command_list.D3DSetComputeRootDescriptorTable(1, descriptors[0].second);
+      command_list.D3DSetComputeRootDescriptorTable(2, descriptors[1].second);
+      NativeResolveConstants constants;
+      constants.mode = uint32_t(write.mode);
+      constants.scale = write.scale;
+      constants.source_offset[0] = int32_t(write.source_x * scale_x);
+      constants.source_offset[1] = int32_t(write.source_y * scale_y);
+      constants.dest_offset[0] = int32_t(write.dest_x * scale_x);
+      constants.dest_offset[1] = int32_t(write.dest_y * scale_y);
+      constants.size[0] = width * scale_x;
+      constants.size[1] = height * scale_y;
+      constants.fill[0] = write.fill_x;
+      constants.fill[1] = write.fill_y;
+      constants.samples = write.source_samples;
+      command_list.D3DSetComputeRoot32BitConstants(0, sizeof(constants) / sizeof(uint32_t),
+                                                   &constants, 0);
+      command_list.D3DDispatch((constants.size[0] + 7) >> 3, (constants.size[1] + 7) >> 3, 1);
+
+      // Leave the texture in the state its users expect it to be in.
+      command_processor_.PushUAVBarrier(texture_resource);
+      command_processor_.PushTransitionBarrier(
+          texture_resource, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, texture_state);
+      d3d12_texture.SetResourceState(texture_state);
+
+      MakeTextureUpToDateAndWatch(texture);
+      ++counts.written;
+      note_mirror(d3d12_texture);
+      return;
+    }
+
+    // The half-pixel offset gap fill and a multisampled source need a shader mode.
+    assert_true(!write.fill_x && !write.fill_y && !write.source_samples);
+
+    // Referenced by the command list now.
+    texture.MarkAsUsed();
+    command_processor_.PushTransitionBarrier(write.source, source_state,
+                                             D3D12_RESOURCE_STATE_COPY_SOURCE);
+    source_state = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    D3D12_RESOURCE_STATES texture_state =
+        d3d12_texture.SetResourceState(D3D12_RESOURCE_STATE_COPY_DEST);
+    command_processor_.PushTransitionBarrier(texture_resource, texture_state,
+                                             D3D12_RESOURCE_STATE_COPY_DEST);
+    command_processor_.SubmitBarriers();
+
+    D3D12_TEXTURE_COPY_LOCATION location_dest;
+    location_dest.pResource = texture_resource;
+    location_dest.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    location_dest.SubresourceIndex = 0;
+    D3D12_TEXTURE_COPY_LOCATION location_source;
+    location_source.pResource = write.source;
+    location_source.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
+    location_source.SubresourceIndex = 0;
+    D3D12_BOX source_box;
+    source_box.left = write.source_x * scale_x;
+    source_box.top = write.source_y * scale_y;
+    source_box.front = 0;
+    source_box.right = (write.source_x + width) * scale_x;
+    source_box.bottom = (write.source_y + height) * scale_y;
+    source_box.back = 1;
+    command_processor_.GetDeferredCommandList().D3DCopyTextureRegion(
+        &location_dest, write.dest_x * scale_x, write.dest_y * scale_y, 0, &location_source,
+        &source_box);
+
+    // Leave the texture in the state its users expect it to be in.
+    command_processor_.PushTransitionBarrier(texture_resource, D3D12_RESOURCE_STATE_COPY_DEST,
+                                             texture_state);
+    d3d12_texture.SetResourceState(texture_state);
+
+    MakeTextureUpToDateAndWatch(texture);
+    ++counts.written;
+    note_mirror(d3d12_texture);
+  });
+  // gpu_lazy_resolve_copies: textures written, none holding the whole rectangle - which sizes they
+  // have against the rectangle, each kind once (16 at most).
+  if (counts.written && !counts.mirror && REXCVAR_GET(gpu_texture_load_report)) {
+    static std::set<uint64_t> logged;
+    const uint64_t kind = uint64_t(write.base_page) ^ (uint64_t(write.dest_x) << 20) ^
+                          (uint64_t(write.dest_y) << 32) ^ (uint64_t(write.width) << 44) ^
+                          (uint64_t(write.height) << 54);
+    if (logged.size() < 16 && logged.insert(kind).second) {
+      std::string sizes;
+      ForEachTextureAtBasePage(write.base_page, [&](Texture& texture) {
+        const TextureKey& key = texture.key();
+        sizes += fmt::format(" {}x{} f{} p{}", key.GetWidth(), key.GetHeight(), uint32_t(key.format),
+                             uint32_t(key.pitch));
+      });
+      REXGPU_INFO("LAZYRESOLVE no mirror: base {:05X} rect {},{} {}x{} format {} pitch {}; textures:{}",
+                  write.base_page, write.dest_x, write.dest_y, write.width, write.height,
+                  uint32_t(write.format), write.pitch, sizes);
+    }
+  }
+}
+
+bool D3D12TextureCache::RebuildLazyResolveCopy(const LazyResolveCopy& copy, D3D12Texture& mirror) {
+  // A replacement (texture_replace_dir) would be read instead of the guest's data.
+  if (!IsLazyResolveRebuildAvailable(copy.unscaled) || mirror.replaced_mip_levels() ||
+      !mirror.resource() || !copy.group_count_x || !copy.group_count_y) {
+    return false;
+  }
+  D3D12SharedMemory& d3d12_shared_memory = static_cast<D3D12SharedMemory&>(shared_memory());
+  if (!copy.unscaled &&
+      (!EnsureScaledResolveMemoryCommitted(copy.extent_start, copy.extent_length) ||
+       !MakeScaledResolveRangeCurrent(copy.dest_base, copy.current_length))) {
+    return false;
+  }
+  ui::d3d12::util::DescriptorCpuGpuHandlePair descriptors[2];
+  if (!command_processor_.RequestOneUseSingleViewDescriptors(uint32_t(rex::countof(descriptors)),
+                                                             descriptors)) {
+    return false;
+  }
+  // The destination as the copy writes it (uint4 elements, resolve_copy_shader_info's
+  // dest_bpe_log2 of the fast 32bpp copy): the current scaled resolve range, or all of shared
+  // memory (the unscaled copy's constants address it from dest_base, as the copy does). The
+  // range was made resident when the copy was skipped (RequestRange there).
+  if (copy.unscaled) {
+    d3d12_shared_memory.WriteUintPow2UAVDescriptor(descriptors[0].first, 4);
+    d3d12_shared_memory.UseForWriting();
+  } else {
+    CreateCurrentScaledResolveRangeUintPow2UAV(descriptors[0].first, 4);
+    TransitionCurrentScaledResolveRange(D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+  }
+  D3D12_SHADER_RESOURCE_VIEW_DESC srv_desc;
+  srv_desc.Format = copy.srv_format;
+  srv_desc.ViewDimension = D3D12_SRV_DIMENSION_TEXTURE2D;
+  srv_desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+  srv_desc.Texture2D.MostDetailedMip = 0;
+  srv_desc.Texture2D.MipLevels = 1;
+  srv_desc.Texture2D.PlaneSlice = 0;
+  srv_desc.Texture2D.ResourceMinLODClamp = 0.0f;
+  ID3D12Resource* mirror_resource = mirror.resource();
+  command_processor_.GetD3D12Provider().GetDevice()->CreateShaderResourceView(
+      mirror_resource, &srv_desc, descriptors[1].first);
+  // Referenced by the command list now.
+  mirror.MarkAsUsed();
+  const D3D12_RESOURCE_STATES mirror_state =
+      mirror.SetResourceState(D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  command_processor_.PushTransitionBarrier(mirror_resource, mirror_state,
+                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+  command_processor_.SubmitBarriers();
+  DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
+  command_processor_.SetExternalPipeline(copy.unscaled ? lazy_rebuild_unscaled_pipeline_
+                                                       : lazy_rebuild_pipeline_);
+  command_list.D3DSetComputeRootSignature(lazy_rebuild_root_signature_);
+  // As the direct resolve colour root signature lays them out: constants, destination, source.
+  command_list.D3DSetComputeRootDescriptorTable(1, descriptors[0].second);
+  command_list.D3DSetComputeRootDescriptorTable(2, descriptors[1].second);
+  // The first of the two direct resolve constants: the mirror's size in host pixels (the rebuild
+  // writes nothing past it); an unscaled mirror is an unscaled texture.
+  std::array<uint32_t, 8> root_constants = copy.root_constants;
+  const TextureKey& mirror_key = mirror.key();
+  const uint32_t mirror_scale_x = copy.unscaled ? 1 : draw_resolution_scale_x();
+  const uint32_t mirror_scale_y = copy.unscaled ? 1 : draw_resolution_scale_y();
+  root_constants[copy.root_constant_count - 2] =
+      std::min(mirror_key.GetWidth() * mirror_scale_x, uint32_t(0xFFFF)) |
+      (std::min(mirror_key.GetHeight() * mirror_scale_y, uint32_t(0xFFFF)) << 16);
+  command_list.D3DSetComputeRoot32BitConstants(0, copy.root_constant_count, root_constants.data(),
+                                               0);
+  command_list.D3DDispatch(copy.group_count_x, copy.group_count_y, 1);
+  if (copy.unscaled) {
+    d3d12_shared_memory.MarkUAVWritesCommitNeeded();
+  } else {
+    MarkCurrentScaledResolveRangeUAVWritesCommitNeeded();
+  }
+  // Leave the mirror in the state its users expect it to be in.
+  command_processor_.PushTransitionBarrier(mirror_resource,
+                                           D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                                           mirror_state);
+  mirror.SetResourceState(mirror_state);
+  return true;
+}
+
+void D3D12TextureCache::PrepareLazyResolveCopiesForResolve(const LazyResolveCopy& resolve) {
+  const uint64_t end = uint64_t(resolve.extent_start) + resolve.extent_length;
+  for (size_t i = 0; i < lazy_resolve_copies_.size();) {
+    PendingLazyResolveCopy& pending = lazy_resolve_copies_[i];
+    const uint64_t pending_end = uint64_t(pending.copy.extent_start) + pending.copy.extent_length;
+    if (pending.copy.extent_start >= end || resolve.extent_start >= pending_end) {
+      ++i;
+      continue;
+    }
+    // A resolve of the other kind (scaled or not) at the same place writes the other buffer, so
+    // it never makes a pending copy moot (Covers compares the kinds), but it's rebuilt first.
+    if (resolve.Covers(pending.copy)) {
+      // Overwritten completely by the resolve, by its copy or by its own pending one.
+      ++lazy_dropped_;
+    } else if (RebuildLazyResolveCopy(pending.copy, *pending.mirror)) {
+      ++lazy_rebuilt_;
+    } else {
+      ++lazy_failed_;
+    }
+    EraseLazyResolveCopy(i);
+  }
+  ReportLazyResolveCopies();
+}
+
+bool D3D12TextureCache::AddLazyResolveCopy(const LazyResolveCopy& copy) {
+  if (!last_native_resolve_mirror_ || !IsLazyResolveRebuildAvailable(copy.unscaled)) {
+    return false;
+  }
+  lazy_resolve_copies_.push_back({copy, last_native_resolve_mirror_});
+  ++lazy_skipped_;
+  if (copy.unscaled) {
+    ++lazy_unscaled_pending_;
+    ++lazy_skipped_unscaled_;
+    lazy_unscaled_start_ = std::min(lazy_unscaled_start_, copy.extent_start);
+    lazy_unscaled_end_ = std::max(lazy_unscaled_end_, copy.extent_start + copy.extent_length);
+  }
+  ReportLazyResolveCopies();
+  return true;
+}
+
+void D3D12TextureCache::EraseLazyResolveCopy(size_t i) {
+  const bool unscaled = lazy_resolve_copies_[i].copy.unscaled;
+  lazy_resolve_copies_.erase(lazy_resolve_copies_.begin() + i);
+  if (!unscaled) {
+    return;
+  }
+  assert_not_zero(lazy_unscaled_pending_);
+  --lazy_unscaled_pending_;
+  // The span of the ones left (a few at a time, so recounted).
+  lazy_unscaled_start_ = UINT32_MAX;
+  lazy_unscaled_end_ = 0;
+  for (const PendingLazyResolveCopy& pending : lazy_resolve_copies_) {
+    if (pending.copy.unscaled) {
+      lazy_unscaled_start_ = std::min(lazy_unscaled_start_, pending.copy.extent_start);
+      lazy_unscaled_end_ =
+          std::max(lazy_unscaled_end_, pending.copy.extent_start + pending.copy.extent_length);
+    }
+  }
+}
+
+void D3D12TextureCache::MaterializeLazyResolveCopies(uint32_t start, uint32_t length,
+                                                     uint32_t kinds) {
+  if (lazy_resolve_copies_.empty() || !length) {
+    return;
+  }
+  const uint64_t end = uint64_t(start) + length;
+  // Unscaled ones only (shared memory's readers, every draw's vertex buffers): outside their span
+  // nothing is pending.
+  if (kinds == kLazyResolveUnscaled &&
+      (!lazy_unscaled_pending_ || start >= lazy_unscaled_end_ || end <= lazy_unscaled_start_)) {
+    return;
+  }
+  for (size_t i = 0; i < lazy_resolve_copies_.size();) {
+    PendingLazyResolveCopy& pending = lazy_resolve_copies_[i];
+    const uint64_t pending_end = uint64_t(pending.copy.extent_start) + pending.copy.extent_length;
+    const uint32_t kind = pending.copy.unscaled ? kLazyResolveUnscaled : kLazyResolveScaled;
+    if (!(kinds & kind) || pending.copy.extent_start >= end || start >= pending_end) {
+      ++i;
+      continue;
+    }
+    if (RebuildLazyResolveCopy(pending.copy, *pending.mirror)) {
+      ++lazy_rebuilt_;
+    } else {
+      ++lazy_failed_;
+    }
+    EraseLazyResolveCopy(i);
+  }
+  ReportLazyResolveCopies();
+}
+
+void D3D12TextureCache::BeforeSharedMemoryRequest(void* context,
+                                                  const std::pair<uint32_t, uint32_t>* ranges,
+                                                  size_t count, bool suppressed) {
+  auto& cache = *static_cast<D3D12TextureCache*>(context);
+  if (!cache.lazy_unscaled_pending_) {
+    return;
+  }
+  for (size_t r = 0; r < count; ++r) {
+    if (suppressed) {
+      // A draw's bindings are set up: nothing may be dispatched (the draw wrote its vertex and
+      // memexport ranges' copies before). Only count what is still pending there.
+      const uint64_t end = uint64_t(ranges[r].first) + ranges[r].second;
+      if (ranges[r].first >= cache.lazy_unscaled_end_ || end <= cache.lazy_unscaled_start_) {
+        continue;
+      }
+      for (const PendingLazyResolveCopy& pending : cache.lazy_resolve_copies_) {
+        if (pending.copy.unscaled && pending.copy.extent_start < end &&
+            ranges[r].first < uint64_t(pending.copy.extent_start) + pending.copy.extent_length) {
+          ++cache.lazy_late_;
+        }
+      }
+      continue;
+    }
+    cache.MaterializeLazyResolveCopies(ranges[r].first, ranges[r].second, kLazyResolveUnscaled);
+    if (!cache.lazy_unscaled_pending_) {
+      break;
+    }
+  }
+}
+
+bool D3D12TextureCache::RebuildFromLastMirror(const LazyResolveCopy& copy) {
+  return last_native_resolve_mirror_ && RebuildLazyResolveCopy(copy, *last_native_resolve_mirror_);
+}
+
+void D3D12TextureCache::ReportLazyResolveCopies() {
+  const uint64_t now_ms = uint64_t(std::chrono::duration_cast<std::chrono::milliseconds>(
+                                       std::chrono::steady_clock::now().time_since_epoch())
+                                       .count());
+  if (!lazy_last_report_ms_) {
+    lazy_last_report_ms_ = now_ms;
+    return;
+  }
+  if (now_ms - lazy_last_report_ms_ < 5000) {
+    return;
+  }
+  // A 5-second report for performance work: debug level (--log_level=debug), not in players' logs.
+  REXGPU_DEBUG(
+      "LAZYRESOLVE skipped {} rebuilt {} dropped {} failed {} pending {} in {} ms; unscaled skipped "
+      "{} pending {} late {}",
+      lazy_skipped_, lazy_rebuilt_, lazy_dropped_, lazy_failed_, lazy_resolve_copies_.size(),
+      now_ms - lazy_last_report_ms_, lazy_skipped_unscaled_, lazy_unscaled_pending_, lazy_late_);
+  lazy_skipped_ = 0;
+  lazy_skipped_unscaled_ = 0;
+  lazy_rebuilt_ = 0;
+  lazy_dropped_ = 0;
+  lazy_failed_ = 0;
+  lazy_late_ = 0;
+  lazy_last_report_ms_ = now_ms;
+}
+
 void D3D12TextureCache::CreateCurrentScaledResolveRangeUintPow2SRV(
     D3D12_CPU_DESCRIPTOR_HANDLE handle, uint32_t element_size_bytes_pow2) {
   assert_true(IsDrawResolutionScaled());
@@ -1451,12 +2008,22 @@ D3D12TextureCache::D3D12Texture::D3D12Texture(D3D12TextureCache& texture_cache,
 void D3D12TextureCache::D3D12Texture::SetReplacement(Microsoft::WRL::ComPtr<ID3D12Resource> resource,
                                                      D3D12_RESOURCE_STATES state,
                                                      Microsoft::WRL::ComPtr<ID3D12Resource> upload,
-                                                     uint32_t mip_levels) {
+                                                     uint32_t mip_levels, bool in_use) {
   auto& d3d12_texture_cache = static_cast<D3D12TextureCache&>(texture_cache());
+  if (!has_unreplaced_desc_ && resource_) {
+    unreplaced_desc_ = resource_->GetDesc();
+    has_unreplaced_desc_ = true;
+  }
   for (const auto& descriptor_pair : srv_descriptors_) {
-    d3d12_texture_cache.ReleaseTextureDescriptor(descriptor_pair.second);
+    // Frames under way may still read through them.
+    if (in_use) {
+      retired_srv_descriptors_.push_back(descriptor_pair.second);
+    } else {
+      d3d12_texture_cache.ReleaseTextureDescriptor(descriptor_pair.second);
+    }
   }
   srv_descriptors_.clear();
+  if (in_use) replaced_original_ = std::move(resource_);
   resource_ = std::move(resource);
   resource_state_ = state;
   replacement_upload_ = std::move(upload);
@@ -1466,8 +2033,43 @@ void D3D12TextureCache::D3D12Texture::SetReplacement(Microsoft::WRL::ComPtr<ID3D
   SetHostMemoryUsage(device->GetResourceAllocationInfo(0, 1, &resource_desc).SizeInBytes);
 }
 
+bool D3D12TextureCache::D3D12Texture::RevertReplacement(
+    std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>>& retired) {
+  if (!replaced_mip_levels_ || !has_unreplaced_desc_) return false;
+  auto& d3d12_texture_cache = static_cast<D3D12TextureCache&>(texture_cache());
+  const ui::d3d12::D3D12Provider& provider =
+      d3d12_texture_cache.command_processor_.GetD3D12Provider();
+  ID3D12Device* device = provider.GetDevice();
+  // Assuming untiling will be the next operation, as in CreateTexture.
+  Microsoft::WRL::ComPtr<ID3D12Resource> fresh;
+  if (FAILED(device->CreateCommittedResource(
+          &ui::d3d12::util::kHeapPropertiesDefault, provider.GetHeapFlagCreateNotZeroed(),
+          &unreplaced_desc_, D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&fresh)))) {
+    return false;
+  }
+  // The descriptors of the replacement: frames under way may still read through them.
+  for (const auto& descriptor_pair : srv_descriptors_) {
+    retired_srv_descriptors_.push_back(descriptor_pair.second);
+  }
+  srv_descriptors_.clear();
+  if (resource_) retired.push_back(std::move(resource_));
+  if (replacement_upload_) retired.push_back(std::move(replacement_upload_));
+  if (replaced_original_) retired.push_back(std::move(replaced_original_));
+  replacement_upload_.Reset();
+  replaced_original_.Reset();
+  resource_ = std::move(fresh);
+  resource_state_ = D3D12_RESOURCE_STATE_COPY_DEST;
+  replaced_mip_levels_ = 0;
+  D3D12_RESOURCE_DESC resource_desc = resource_->GetDesc();
+  SetHostMemoryUsage(device->GetResourceAllocationInfo(0, 1, &resource_desc).SizeInBytes);
+  return true;
+}
+
 D3D12TextureCache::D3D12Texture::~D3D12Texture() {
   auto& d3d12_texture_cache = static_cast<D3D12TextureCache&>(texture_cache());
+  for (uint32_t descriptor_index : retired_srv_descriptors_) {
+    d3d12_texture_cache.ReleaseTextureDescriptor(descriptor_index);
+  }
   for (const auto& descriptor_pair : srv_descriptors_) {
     d3d12_texture_cache.ReleaseTextureDescriptor(descriptor_pair.second);
   }
@@ -1588,6 +2190,19 @@ std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateTexture(TextureK
   // Untiling through a buffer instead of using unordered access because copying
   // is not done that often.
   desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+  if (REXCVAR_GET(gpu_native_resolves) && key.tiled &&
+      key.dimension == xenos::DataDimension::k2DOrStacked && key.depth_or_array_size_minus_1 == 0 &&
+      key.mip_max_level == 0 &&
+      (key.format == xenos::TextureFormat::k_16_16_FLOAT ||
+       key.format == xenos::TextureFormat::k_16_16_16_16_FLOAT ||
+       key.format == xenos::TextureFormat::k_8_8_8_8 ||
+       key.format == xenos::TextureFormat::k_2_10_10_10 ||
+       key.format == xenos::TextureFormat::k_32_FLOAT ||
+       key.format == xenos::TextureFormat::k_24_8 ||
+       key.format == xenos::TextureFormat::k_24_8_FLOAT)) {
+    // Native resolve destinations written by native_resolve_cs (WriteNativeResolveToTextures).
+    desc.Flags |= D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
+  }
   const ui::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
   ID3D12Device* device = provider.GetDevice();
   // Assuming untiling will be the next operation.
@@ -1604,7 +2219,28 @@ std::unique_ptr<TextureCache::Texture> D3D12TextureCache::CreateTexture(TextureK
 bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, bool load_base,
                                                               bool load_mips) {
   D3D12Texture& d3d12_texture = static_cast<D3D12Texture&>(texture);
-  // A replacement (texture_replace_dir) stays: the guest's data doesn't go into it.
+  // The base level is loaded again when the guest wrote into the texture's memory: a figure
+  // change puts another texture of the same address, size and format there. A replacement (or the
+  // lack of one) belongs to the data the files were checked for, so look at the data again.
+  if (load_base && d3d12_texture.files_checked && d3d12_texture.checked_hash_valid) {
+    uint64_t current_hash = 0;
+    if (!DumpOrReplaceTexture(d3d12_texture, &current_hash) ||
+        current_hash != d3d12_texture.checked_hash) {
+      if (d3d12_texture.replaced_mip_levels()) {
+        std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retired;
+        if (d3d12_texture.RevertReplacement(retired)) {
+          const uint64_t submission = command_processor_.GetCurrentSubmission();
+          for (auto& resource : retired) {
+            retired_replacements_.emplace_back(submission, std::move(resource));
+          }
+        }
+      }
+      d3d12_texture.files_checked = false;
+      d3d12_texture.checked_hash_valid = false;
+    }
+  }
+  // A replacement (texture_replace_dir) stays while the guest's data is the same: the guest's
+  // data doesn't go into it.
   if (d3d12_texture.replaced_mip_levels()) {
     return true;
   }
@@ -1615,6 +2251,20 @@ bool D3D12TextureCache::LoadTextureDataFromResidentMemoryImpl(Texture& texture, 
     }
   }
   TextureKey texture_key = d3d12_texture.key();
+
+  // gpu_lazy_resolve_copies: the scaled resolve memory this load reads holds the skipped copies
+  // first (from their mirrors, which may be this texture: it's only overwritten below).
+  // (Unscaled ones: shared memory's RequestRanges hook, before the load requested its ranges.)
+  if (texture_key.scaled_resolve && !lazy_resolve_copies_.empty()) {
+    if (load_base) {
+      MaterializeLazyResolveCopies(texture_key.base_page << 12, d3d12_texture.GetGuestBaseSize(),
+                                   kLazyResolveScaled);
+    }
+    if (load_mips) {
+      MaterializeLazyResolveCopies(texture_key.mip_page << 12, d3d12_texture.GetGuestMipsSize(),
+                                   kLazyResolveScaled);
+    }
+  }
 
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
   ID3D12Device* device = command_processor_.GetD3D12Provider().GetDevice();
@@ -2277,6 +2927,11 @@ constexpr uint32_t FourCC(char a, char b, char c, char d) {
   return uint32_t(uint8_t(a)) | uint32_t(uint8_t(b)) << 8 | uint32_t(uint8_t(c)) << 16 |
          uint32_t(uint8_t(d)) << 24;
 }
+constexpr uint32_t kFourCC[3] = {FourCC('D', 'X', 'T', '1'), FourCC('D', 'X', 'T', '3'),
+                                 FourCC('D', 'X', 'T', '5')};
+// 8888 texels, kept as the guest has them after the endian swap (B, G, R, A in memory for the
+// games' UI): a DDS with A8R8G8B8 masks shows them in their colours.
+constexpr int kFamily8888 = 3;
 
 // 0 BC1, 1 BC2, 2 BC3, or -1 for the formats this doesn't handle.
 int BlockFamily(xenos::TextureFormat format) {
@@ -2287,6 +2942,8 @@ int BlockFamily(xenos::TextureFormat format) {
       return 1;
     case xenos::TextureFormat::k_DXT4_5:
       return 2;
+    case xenos::TextureFormat::k_8_8_8_8:
+      return kFamily8888;
     default:
       return -1;
   }
@@ -2305,6 +2962,9 @@ int BlockFamily(DXGI_FORMAT format) {
     case DXGI_FORMAT_BC3_UNORM:
     case DXGI_FORMAT_BC3_UNORM_SRGB:
       return 2;
+    case DXGI_FORMAT_R8G8B8A8_TYPELESS:
+    case DXGI_FORMAT_R8G8B8A8_UNORM:
+      return kFamily8888;
     default:
       return -1;
   }
@@ -2337,15 +2997,25 @@ const std::unordered_map<uint64_t, std::filesystem::path>& ReplacementIndex() {
 
 }  // namespace
 
-bool D3D12TextureCache::DumpOrReplaceTexture(D3D12Texture& texture) {
+bool D3D12TextureCache::DumpOrReplaceTexture(D3D12Texture& texture, uint64_t* probe_hash) {
   const std::string& dump_dir = REXCVAR_GET(texture_dump_dir);
   const std::string& replace_dir = REXCVAR_GET(texture_replace_dir);
-  if (dump_dir.empty() && replace_dir.empty()) return false;
+  const bool patches = HasTexturePatches();
+  if (dump_dir.empty() && replace_dir.empty() && !patches) return false;
   const TextureKey key = texture.key();
   const int family = BlockFamily(key.format);
   const uint32_t width = key.GetWidth(), height = key.GetHeight();
-  // 2D textures in BC1-BC3 the host keeps compressed, not render-to-texture results, not tiny.
-  if (family < 0 || key.scaled_resolve || key.dimension != xenos::DataDimension::k2DOrStacked ||
+  // With patches alone, only a texture of a size one is registered for is worth untiling and
+  // hashing (the patches of a game are a handful of known textures).
+  const bool patch_size = patches && HasTexturePatchSize(width, height);
+  if (dump_dir.empty() && replace_dir.empty() && !patch_size) return false;
+  // 8888 only for a dump or a patch, never a replacement file: at scale 1 resolves aren't scaled,
+  // so a render target's first content could match a file and the target would stay frozen.
+  if (family == kFamily8888 && dump_dir.empty() && !patch_size) return false;
+  // 2D textures in BC1-BC3 the host keeps compressed and 8888 ones up to 1024x1024 (UI atlases;
+  // bigger ones are mostly render targets), not render-to-texture results, not tiny.
+  if (family < 0 || (family == kFamily8888 && (width > 1024 || height > 1024)) ||
+      key.scaled_resolve || key.dimension != xenos::DataDimension::k2DOrStacked ||
       key.GetDepthOrArraySize() != 1 || width < 32 || height < 32 ||
       IsDecompressionNeeded(key.format, width, height) ||
       BlockFamily(GetDXGIResourceFormat(key)) != family) {
@@ -2354,8 +3024,9 @@ bool D3D12TextureCache::DumpOrReplaceTexture(D3D12Texture& texture) {
   // The top level in the guest's memory, untiled and in little-endian order, as a DDS has it.
   const FormatInfo* info = FormatInfo::Get(key.format);
   const uint32_t bytes_per_block = info->bytes_per_block();
-  const uint32_t bytes_per_block_log2 = bytes_per_block == 16 ? 4 : 3;
-  const uint32_t blocks_x = (width + 3) / 4, blocks_y = (height + 3) / 4;
+  const uint32_t bytes_per_block_log2 = bytes_per_block == 16 ? 4 : bytes_per_block == 8 ? 3 : 2;
+  const uint32_t blocks_x = (width + info->block_width - 1) / info->block_width,
+                 blocks_y = (height + info->block_height - 1) / info->block_height;
   const auto& base = texture.guest_layout().base;
   const uint32_t guest_size = texture.GetGuestBaseSize();
   const uint8_t* guest =
@@ -2396,9 +3067,13 @@ bool D3D12TextureCache::DumpOrReplaceTexture(D3D12Texture& texture) {
   const uint64_t hash =
       XXH3_64bits_withSeed(linear.data(), linear.size(),
                            uint64_t(family) | uint64_t(width) << 8 | uint64_t(height) << 24);
+  if (probe_hash) {
+    *probe_hash = hash;
+    return true;
+  }
+  texture.checked_hash = hash;
+  texture.checked_hash_valid = true;
   const std::string name = fmt::format("{:016X}.dds", hash);
-  static const uint32_t kFourCC[3] = {FourCC('D', 'X', 'T', '1'), FourCC('D', 'X', 'T', '3'),
-                                      FourCC('D', 'X', 'T', '5')};
 
   // The dump: once per content, written on a thread of its own.
   if (!dump_dir.empty()) {
@@ -2410,18 +3085,28 @@ bool D3D12TextureCache::DumpOrReplaceTexture(D3D12Texture& texture) {
       first = dumped.insert(hash).second;
     }
     if (first) {
-      std::thread([path = Utf8Dir(dump_dir) / name, data = linear, width, height,
-                   four_cc = kFourCC[family]] {
+      std::thread([path = Utf8Dir(dump_dir) / name, data = linear, width, height, family] {
         DdsHeader h = {};
         h.size = sizeof(DdsHeader);
-        h.flags = 0x1 | 0x2 | 0x4 | 0x1000 | 0x80000;  // caps, height, width, pixel format, linear size
         h.height = height;
         h.width = width;
-        h.pitch_or_linear_size = uint32_t(data.size());
         h.mip_map_count = 1;
         h.pixel_format.size = 32;
-        h.pixel_format.flags = 0x4;  // DDPF_FOURCC
-        h.pixel_format.four_cc = four_cc;
+        if (family == kFamily8888) {
+          h.flags = 0x1 | 0x2 | 0x4 | 0x8 | 0x1000;  // caps, height, width, pitch, pixel format
+          h.pitch_or_linear_size = width * 4;
+          h.pixel_format.flags = 0x40 | 0x1;  // DDPF_RGB | DDPF_ALPHAPIXELS
+          h.pixel_format.rgb_bit_count = 32;
+          h.pixel_format.r_mask = 0x00FF0000;
+          h.pixel_format.g_mask = 0x0000FF00;
+          h.pixel_format.b_mask = 0x000000FF;
+          h.pixel_format.a_mask = 0xFF000000;
+        } else {
+          h.flags = 0x1 | 0x2 | 0x4 | 0x1000 | 0x80000;  // caps, height, width, pixel format, linear size
+          h.pitch_or_linear_size = uint32_t(data.size());
+          h.pixel_format.flags = 0x4;  // DDPF_FOURCC
+          h.pixel_format.four_cc = kFourCC[family];
+        }
         h.caps = 0x1000;  // DDSCAPS_TEXTURE
         std::error_code ec;
         std::filesystem::create_directories(path.parent_path(), ec);
@@ -2433,113 +3118,254 @@ bool D3D12TextureCache::DumpOrReplaceTexture(D3D12Texture& texture) {
     }
   }
 
-  // The replacement: <hash>.dds of the same block format.
-  if (replace_dir.empty()) return false;
-  const auto& index = ReplacementIndex();
-  const auto it = index.find(hash);
-  if (it == index.end()) return false;
-  const auto load_start = std::chrono::steady_clock::now();
-  // One read of the whole file: this runs on the GPU thread while the game waits, and reading it
-  // through stream iterators byte by byte made a figure change stutter with an HD pack (a 1024x1024
-  // DXT5 with mips is about 1.4 MB, and a new character brings dozens).
-  std::ifstream in(it->second, std::ios::binary | std::ios::ate);
-  const std::streamoff file_size = in ? std::streamoff(in.tellg()) : std::streamoff(0);
-  std::vector<uint8_t> file(file_size > 0 ? size_t(file_size) : 0);
-  if (!file.empty()) {
-    in.seekg(0);
-    if (!in.read(reinterpret_cast<char*>(file.data()), std::streamsize(file.size()))) file.clear();
+  // A texture patch (texture_patch.h) first: game code redraws it from the guest's data. Else
+  // the replacement: <hash>.dds of the same format.
+  ReplacementJob job;
+  if (patch_size && HasTexturePatch(hash)) {
+    job.patch_source = std::move(linear);
+    job.hash = hash;
+  } else {
+    if (replace_dir.empty() || family == kFamily8888) return false;
+    const auto& index = ReplacementIndex();
+    const auto it = index.find(hash);
+    if (it == index.end()) return false;
+    job.path = it->second;
   }
+  job.hash = hash;
+  job.key = key;
+  job.desc = texture.resource()->GetDesc();
+  job.family = family;
+  job.width = width;
+  job.height = height;
+  job.name = name;
+  if (REXCVAR_GET(texture_replace_async)) {
+    QueueReplacement(std::move(job));
+    // The guest's own texture until the replacement is ready (ApplyReadyReplacements).
+    return false;
+  }
+  ReplacementResult result;
+  if (!MakeReplacement(job, result)) return false;
+  ApplyReplacement(texture, result, false);
+  return true;
+}
+
+// Reads the file and makes the resources, without touching anything of the GPU thread: D3D12's
+// device methods may be called from any thread.
+bool D3D12TextureCache::MakeReplacement(const ReplacementJob& job, ReplacementResult& out) const {
+  const auto load_start = std::chrono::steady_clock::now();
+  // One read of the whole file: reading it through stream iterators byte by byte made a figure
+  // change stutter with an HD pack (a 1024x1024 DXT5 with mips is about 1.4 MB, and a new character
+  // brings dozens).
+  std::vector<uint8_t> file;
+  if (!job.patch_source.empty()) {
+    if (!ApplyTexturePatch(job.hash, job.width, job.height, job.patch_source.data(),
+                           job.patch_source.size(), file)) {
+      return false;
+    }
+  } else {
+    std::ifstream in(job.path, std::ios::binary | std::ios::ate);
+    const std::streamoff file_size = in ? std::streamoff(in.tellg()) : std::streamoff(0);
+    file.resize(file_size > 0 ? size_t(file_size) : 0);
+    if (!file.empty()) {
+      in.seekg(0);
+      if (!in.read(reinterpret_cast<char*>(file.data()), std::streamsize(file.size()))) file.clear();
+    }
+  }
+  // The name for a warning, made only then: path::string() throws for characters the ANSI code page
+  // can't hold (a user name in Cyrillic), and this runs on a worker thread.
+  const auto what = [&job] {
+    if (!job.patch_source.empty()) return job.name + " (patch)";
+    const auto u8 = job.path.u8string();
+    return std::string(u8.begin(), u8.end());
+  };
   if (file.size() < 4 + sizeof(DdsHeader) || std::memcmp(file.data(), "DDS ", 4) != 0) return false;
-  DdsHeader h;
-  std::memcpy(&h, file.data() + 4, sizeof(h));
+  DdsHeader header;
+  std::memcpy(&header, file.data() + 4, sizeof(header));
   size_t data_offset = 4 + sizeof(DdsHeader);
   int dds_family = -1;
   for (int f = 0; f < 3; ++f) {
-    if (h.pixel_format.four_cc == kFourCC[f]) dds_family = f;
+    if (header.pixel_format.four_cc == kFourCC[f]) dds_family = f;
   }
-  if (h.pixel_format.four_cc == FourCC('D', 'X', '1', '0') && file.size() >= data_offset + 20) {
+  // 8888 as the dump writes it: 32 bits a texel with alpha, A8R8G8B8 masks (B, G, R, A in memory).
+  if (!(header.pixel_format.flags & 0x4) && (header.pixel_format.flags & 0x1) &&
+      header.pixel_format.rgb_bit_count == 32 && header.pixel_format.r_mask == 0x00FF0000 &&
+      header.pixel_format.g_mask == 0x0000FF00 && header.pixel_format.b_mask == 0x000000FF &&
+      header.pixel_format.a_mask == 0xFF000000) {
+    dds_family = kFamily8888;
+  }
+  if (header.pixel_format.four_cc == FourCC('D', 'X', '1', '0') && file.size() >= data_offset + 20) {
     uint32_t dxgi_format;
     std::memcpy(&dxgi_format, file.data() + data_offset, 4);
     dds_family = BlockFamily(DXGI_FORMAT(dxgi_format));
+    // 8888 only in the layout above: a DX10 R8G8B8A8 file holds R, G, B, A, the guest's texels
+    // B, G, R, A, and copied as they are red and blue would swap.
+    if (dds_family == kFamily8888) dds_family = -1;
     data_offset += 20;
   }
-  const uint32_t mips = std::max(uint32_t(1), h.mip_map_count);
-  if (dds_family != family || !h.width || !h.height || (h.width & 3) || (h.height & 3) ||
-      mips > 16 || h.width > 16384 || h.height > 16384) {
-    REXGPU_WARN("Texture replacement: {} is not a {}x{}-compatible DXT{} DDS", it->second.string(),
-                width, height, family == 0 ? 1 : family == 1 ? 3 : 5);
+  const uint32_t mips = std::max(uint32_t(1), header.mip_map_count);
+  const bool blocks = dds_family >= 0 && dds_family < kFamily8888;
+  if (dds_family != job.family || !header.width || !header.height ||
+      (blocks && ((header.width & 3) || (header.height & 3))) || mips > 16 ||
+      header.width > 16384 || header.height > 16384) {
+    REXGPU_WARN("Texture replacement: {} is not a {}x{}-compatible {} DDS", what(), job.width,
+                job.height,
+                job.family == 0   ? "DXT1"
+                : job.family == 1 ? "DXT3"
+                : job.family == 2 ? "DXT5"
+                                  : "8888");
     return false;
   }
-  D3D12_RESOURCE_DESC desc = texture.resource()->GetDesc();
-  desc.Width = h.width;
-  desc.Height = h.height;
+  D3D12_RESOURCE_DESC desc = job.desc;
+  desc.Width = header.width;
+  desc.Height = header.height;
   desc.MipLevels = UINT16(mips);
   const ui::d3d12::D3D12Provider& provider = command_processor_.GetD3D12Provider();
   ID3D12Device* device = provider.GetDevice();
-  std::array<D3D12_PLACED_SUBRESOURCE_FOOTPRINT, 16> layouts;
   std::array<UINT, 16> rows;
   std::array<UINT64, 16> row_bytes;
   UINT64 upload_size = 0;
-  device->GetCopyableFootprints(&desc, 0, mips, 0, layouts.data(), rows.data(), row_bytes.data(),
+  device->GetCopyableFootprints(&desc, 0, mips, 0, out.layouts.data(), rows.data(), row_bytes.data(),
                                 &upload_size);
   // The file's levels one after the other, each its blocks row by row.
   size_t needed = data_offset;
   for (uint32_t m = 0; m < mips; ++m) needed += size_t(rows[m]) * row_bytes[m];
   if (file.size() < needed) {
-    REXGPU_WARN("Texture replacement: {} is too short for {} mips", it->second.string(), mips);
+    REXGPU_WARN("Texture replacement: {} is too short for {} mips", what(), mips);
     return false;
   }
-  Microsoft::WRL::ComPtr<ID3D12Resource> resource, upload;
   D3D12_RESOURCE_DESC upload_desc;
   ui::d3d12::util::FillBufferResourceDesc(upload_desc, upload_size, D3D12_RESOURCE_FLAG_NONE);
   if (FAILED(device->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesDefault,
                                              provider.GetHeapFlagCreateNotZeroed(), &desc,
                                              D3D12_RESOURCE_STATE_COPY_DEST, nullptr,
-                                             IID_PPV_ARGS(&resource))) ||
+                                             IID_PPV_ARGS(&out.resource))) ||
       FAILED(device->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesUpload,
                                              provider.GetHeapFlagCreateNotZeroed(), &upload_desc,
                                              D3D12_RESOURCE_STATE_GENERIC_READ, nullptr,
-                                             IID_PPV_ARGS(&upload)))) {
+                                             IID_PPV_ARGS(&out.upload)))) {
     return false;
   }
   uint8_t* mapped = nullptr;
   D3D12_RANGE no_read = {0, 0};
-  if (FAILED(upload->Map(0, &no_read, reinterpret_cast<void**>(&mapped)))) return false;
+  if (FAILED(out.upload->Map(0, &no_read, reinterpret_cast<void**>(&mapped)))) return false;
   const uint8_t* source = file.data() + data_offset;
   for (uint32_t m = 0; m < mips; ++m) {
     for (UINT row = 0; row < rows[m]; ++row) {
-      std::memcpy(mapped + layouts[m].Offset + UINT64(row) * layouts[m].Footprint.RowPitch, source,
-                  size_t(row_bytes[m]));
+      std::memcpy(mapped + out.layouts[m].Offset + UINT64(row) * out.layouts[m].Footprint.RowPitch,
+                  source, size_t(row_bytes[m]));
       source += row_bytes[m];
     }
   }
-  upload->Unmap(0, nullptr);
+  out.upload->Unmap(0, nullptr);
+  out.key = job.key;
+  out.hash = job.hash;
+  out.name = job.name;
+  out.guest_width = job.width;
+  out.guest_height = job.height;
+  out.width = header.width;
+  out.height = header.height;
+  out.mips = mips;
+  out.make_us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - load_start)
+                             .count());
+  return true;
+}
+
+// On the GPU thread, with its command list open. in_use: frames under way may already draw with
+// the guest's texture.
+void D3D12TextureCache::ApplyReplacement(D3D12Texture& texture, ReplacementResult& result,
+                                         bool in_use) {
   DeferredCommandList& command_list = command_processor_.GetDeferredCommandList();
-  for (uint32_t m = 0; m < mips; ++m) {
+  for (uint32_t m = 0; m < result.mips; ++m) {
     D3D12_TEXTURE_COPY_LOCATION dst, src;
-    dst.pResource = resource.Get();
+    dst.pResource = result.resource.Get();
     dst.Type = D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX;
     dst.SubresourceIndex = m;
-    src.pResource = upload.Get();
+    src.pResource = result.upload.Get();
     src.Type = D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT;
-    src.PlacedFootprint = layouts[m];
+    src.PlacedFootprint = result.layouts[m];
     command_list.D3DCopyTextureRegion(&dst, 0, 0, 0, &src, nullptr);
   }
-  texture.SetReplacement(std::move(resource), D3D12_RESOURCE_STATE_COPY_DEST, std::move(upload),
-                         mips);
-  static std::atomic<uint32_t> replaced{0};
-  // The time the GPU thread spent on it (reading, the two resources, the copy), for the log.
-  static std::atomic<uint64_t> spent_us{0};
-  const uint64_t us = uint64_t(std::chrono::duration_cast<std::chrono::microseconds>(
-                                   std::chrono::steady_clock::now() - load_start)
-                                   .count());
-  const uint64_t total_us = spent_us += us;
-  const uint32_t count = ++replaced;
-  if (count <= 20 || count % 100 == 0) {
-    REXGPU_INFO("Texture replacement: {} ({}x{} -> {}x{}, {} mips, {:.1f} ms), {} so far, {} ms in all", name,
-                width, height, h.width, h.height, mips, double(us) / 1000.0, count, total_us / 1000);
+  texture.SetReplacement(std::move(result.resource), D3D12_RESOURCE_STATE_COPY_DEST,
+                         std::move(result.upload), result.mips, in_use);
+  static uint32_t replaced = 0;
+  // The time reading and making it took (on a worker with texture_replace_async), for the log.
+  static uint64_t spent_us = 0;
+  spent_us += result.make_us;
+  ++replaced;
+  if (replaced <= 20 || replaced % 100 == 0) {
+    REXGPU_INFO("Texture replacement: {} ({}x{} -> {}x{}, {} mips, {:.1f} ms), {} so far, {} ms in all", result.name,
+                result.guest_width, result.guest_height, result.width, result.height, result.mips,
+                double(result.make_us) / 1000.0, replaced, spent_us / 1000);
   }
-  return true;
+}
+
+void D3D12TextureCache::ReleaseRetiredReplacements() {
+  const uint64_t completed = command_processor_.GetCompletedSubmission();
+  while (!retired_replacements_.empty() && retired_replacements_.front().first <= completed) {
+    retired_replacements_.pop_front();
+  }
+}
+
+void D3D12TextureCache::QueueReplacement(ReplacementJob job) {
+  std::lock_guard lock(replacement_mutex_);
+  if (replacement_workers_.empty()) {
+    for (int i = 0; i < 2; ++i) replacement_workers_.emplace_back([this] { ReplacementWorker(); });
+  }
+  replacement_jobs_.push_back(std::move(job));
+  replacement_wake_.notify_one();
+}
+
+void D3D12TextureCache::ReplacementWorker() {
+  std::unique_lock lock(replacement_mutex_);
+  while (true) {
+    replacement_wake_.wait(lock, [this] { return replacement_stop_ || !replacement_jobs_.empty(); });
+    if (replacement_stop_) return;
+    ReplacementJob job = std::move(replacement_jobs_.front());
+    replacement_jobs_.pop_front();
+    lock.unlock();
+    ReplacementResult result;
+    const bool made = MakeReplacement(job, result);
+    lock.lock();
+    if (made) {
+      replacement_results_.push_back(std::move(result));
+      replacement_results_ready_.store(true, std::memory_order_relaxed);
+    }
+  }
+}
+
+void D3D12TextureCache::ApplyReadyReplacements() {
+  if (!replacement_results_ready_.load(std::memory_order_relaxed)) return;
+  std::vector<ReplacementResult> ready;
+  {
+    std::lock_guard lock(replacement_mutex_);
+    ready.swap(replacement_results_);
+    replacement_results_ready_.store(false, std::memory_order_relaxed);
+  }
+  bool applied = false;
+  for (ReplacementResult& result : ready) {
+    // Looked up again: the texture may have gone since the file was queued.
+    Texture* found = FindExistingTexture(result.key);
+    if (!found) continue;
+    D3D12Texture& texture = static_cast<D3D12Texture&>(*found);
+    if (texture.replaced_mip_levels()) continue;
+    // The guest may have put other data into the texture since the file was queued.
+    if (!texture.checked_hash_valid || texture.checked_hash != result.hash) continue;
+    ApplyReplacement(texture, result, true);
+    applied = true;
+  }
+  // The bindings hold descriptors of the old resources.
+  if (applied) ResetTextureBindings();
+}
+
+void D3D12TextureCache::StopReplacementWorkers() {
+  {
+    std::lock_guard lock(replacement_mutex_);
+    replacement_stop_ = true;
+  }
+  replacement_wake_.notify_all();
+  for (std::thread& worker : replacement_workers_) worker.join();
+  replacement_workers_.clear();
 }
 
 }  // namespace rex::graphics::d3d12

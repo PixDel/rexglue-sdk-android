@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <iterator>
@@ -44,6 +45,34 @@ REXCVAR_DEFINE_BOOL(snorm16_render_target_full_range, true, "GPU",
 REXCVAR_DEFINE_BOOL(direct_host_resolve, true, "GPU",
                     "Resolve from host render targets directly to shared memory when possible")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_BOOL(gpu_transfer_report, false, "GPU",
+                    "Log the EDRAM ownership transfers between render targets by kind every few seconds");
+
+REXCVAR_DEFINE_BOOL(gpu_native_surfaces, false, "GPU",
+                    "Drop the EDRAM ownership transfers between render targets, except the kinds the game "
+                    "needs (gpu_transfer_report logs the counts)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_BOOL(gpu_native_resolves, true, "GPU",
+                    "A resolve also copies its result from the host render target straight into "
+                    "the textures that view the destination, so they skip the reload from memory "
+                    "(false: they reload, as before)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_STRING(gpu_native_surfaces_keep, "", "GPU",
+                      "With gpu_native_surfaces: the transfer kinds this game still needs, as the "
+                      "report names them (\"C2x1->D0x1\" for one pair, \"C2x1\" for all from or to it), "
+                      "comma-separated")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
+REXCVAR_DEFINE_INT32(draw_resolution_scale_threshold, 0, "GPU",
+                     "Render targets with a pitch at or below this many pixels skip the resolution "
+                     "scale (small post-processing chains: bloom, blur, depth of field). 0: off. The "
+                     "pitch is compared after rounding up to 80-pixel EDRAM tiles. Host render "
+                     "targets only (from Xenia Canary 74db632ab3)")
+    .range(0, 8192)
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 REXCVAR_DEFINE_BOOL(render_target_update_skip, true, "GPU",
                     "Skip the render target lookups and EDRAM ownership walks of a draw whose "
@@ -372,6 +401,40 @@ void RenderTargetCache::InitializeCommon() {
   ownership_ranges_.emplace(std::piecewise_construct, std::forward_as_tuple(uint32_t(0)),
                             std::forward_as_tuple(edram_layout_.tile_count, RenderTargetKey(),
                                                   RenderTargetKey(), RenderTargetKey()));
+
+  if (REXCVAR_GET(draw_resolution_scale_threshold) > 0) {
+    if (GetPath() != Path::kHostRenderTargets || !SupportsScaleThreshold()) {
+      REXGPU_WARN("draw_resolution_scale_threshold needs D3D12 host render targets - ignoring");
+    } else if (!IsDrawResolutionScaled()) {
+      REXGPU_WARN("draw_resolution_scale_threshold does nothing at resolution scale 1");
+    } else {
+      REXGPU_INFO("draw_resolution_scale_threshold: render targets up to {} pixels wide at 1x",
+                  REXCVAR_GET(draw_resolution_scale_threshold));
+    }
+  }
+
+  // Only whether this backend can is fixed here; gpu_native_surfaces itself is read on each use
+  // (NativeSurfaces), as a game's default for it can come after this.
+  native_surfaces_supported_ = GetPath() == Path::kHostRenderTargets && SupportsNativeSurfaces();
+  native_surfaces_logged_ = -1;
+}
+
+bool RenderTargetCache::NativeSurfaces() {
+  // Read on each use, as before the Vulkan fix: Spyro's Adventure sets its default in OnPostSetup,
+  // which can come after InitializeCommon (its Vulkan check route at resolution scale 1 found the
+  // setting still off there, the smoke at scale 2 on).
+  const bool wanted = REXCVAR_GET(gpu_native_surfaces);
+  const bool on = wanted && native_surfaces_supported_;
+  const int state = !wanted ? 0 : (on ? 1 : 2);
+  if (state != native_surfaces_logged_) {
+    native_surfaces_logged_ = state;
+    if (state == 1) {
+      REXGPU_INFO("gpu_native_surfaces: on (D3D12 host render targets)");
+    } else if (state == 2) {
+      REXGPU_WARN("gpu_native_surfaces needs D3D12 host render targets - ignoring");
+    }
+  }
+  return on;
 }
 
 void RenderTargetCache::DestroyAllRenderTargets(bool shutting_down) {
@@ -434,6 +497,32 @@ void RenderTargetCache::BeginFrame() {
   ResetAccumulatedRenderTargets();
 }
 
+bool RenderTargetCache::IsScaleNativeForPitch(uint32_t pitch_tiles_at_32bpp,
+                                              xenos::MsaaSamples msaa_samples) const {
+  const int32_t threshold = REXCVAR_GET(draw_resolution_scale_threshold);
+  if (threshold <= 0 || !IsDrawResolutionScaled() || GetPath() != Path::kHostRenderTargets ||
+      !SupportsScaleThreshold()) {
+    return false;
+  }
+  // The pitch is the only guest surface dimension that's reliably known (host render target
+  // heights cover all of the EDRAM, and draw height estimates would flip a surface between
+  // classes). Pitch and MSAA are shared by every surface of a draw, so depth and colour always
+  // land in the same class.
+  const uint32_t pitch_pixels_tile_aligned =
+      RenderTargetKey::GetWidth(pitch_tiles_at_32bpp, msaa_samples);
+  return pitch_pixels_tile_aligned != 0 && pitch_pixels_tile_aligned <= uint32_t(threshold);
+}
+
+bool RenderTargetCache::IsDrawScaleNative() const {
+  auto rb_surface_info = register_file().Get<reg::RB_SURFACE_INFO>();
+  // The same pitch normalization as in Update.
+  uint32_t msaa_samples_x_log2 = uint32_t(rb_surface_info.msaa_samples >= xenos::MsaaSamples::k4X);
+  uint32_t pitch_tiles_at_32bpp =
+      ((rb_surface_info.surface_pitch << msaa_samples_x_log2) + (xenos::kEdramTileWidthSamples - 1)) /
+      xenos::kEdramTileWidthSamples;
+  return IsScaleNativeForPitch(pitch_tiles_at_32bpp, rb_surface_info.msaa_samples);
+}
+
 bool RenderTargetCache::Update(bool is_rasterization_done,
                                reg::RB_DEPTHCONTROL normalized_depth_control,
                                uint32_t normalized_color_mask, const Shader& vertex_shader) {
@@ -473,10 +562,12 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
   uint32_t pitch_tiles_at_32bpp =
       ((pitch_pixels << msaa_samples_x_log2) + (xenos::kEdramTileWidthSamples - 1)) /
       xenos::kEdramTileWidthSamples;
+  // The scale class of all the surfaces of this draw.
+  const bool scale_native = IsScaleNativeForPitch(pitch_tiles_at_32bpp, msaa_samples);
   if (!interlock_barrier_only) {
     uint32_t pitch_pixels_tile_aligned_scaled =
         pitch_tiles_at_32bpp * (xenos::kEdramTileWidthSamples >> msaa_samples_x_log2) *
-        draw_resolution_scale_x();
+        (scale_native ? 1 : draw_resolution_scale_x());
     uint32_t max_render_target_width = GetMaxRenderTargetWidth();
     if (pitch_pixels_tile_aligned_scaled > max_render_target_width) {
       // TODO(Triang3l): If really needed for some game on some device, clamp
@@ -692,6 +783,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     rt_key.msaa_samples = host_msaa_samples;
     rt_key.is_depth = rt_bit_index == 0;
     rt_key.resource_format = resource_formats[rt_bit_index];
+    rt_key.scale_native = uint32_t(scale_native);
     if (!interlock_barrier_only) {
       RenderTarget* render_target;
       if (skip_ownership && update_skip_.sorted_bit_indices[i] == rt_bit_index &&
@@ -884,9 +976,13 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
           transfer_skip_tiles_ += overwritten_tiles[i];
         }
       }
-      if (transfer_skip_draws_ == 1 || (transfer_skip_draws_ & 0xFFF) == 0) {
+      // The first at info (the path is in use), the running count at debug level.
+      if (transfer_skip_draws_ == 1) {
         REXGPU_INFO("Transfer skip: {} draws overwrote {} tiles without an ownership transfer",
                     transfer_skip_draws_, transfer_skip_tiles_);
+      } else if ((transfer_skip_draws_ & 0xFFF) == 0) {
+        REXGPU_DEBUG("Transfer skip: {} draws overwrote {} tiles without an ownership transfer",
+                     transfer_skip_draws_, transfer_skip_tiles_);
       }
     }
     // The narrower draw: every render target it would transfer into must be a color one it writes
@@ -916,10 +1012,14 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
                                                      << SupersampleShiftY(msaa_samples);
         last_update_transfer_cutout_bits_ = transfer_bits;
         ++transfer_cutout_draws_;
-        if (transfer_cutout_draws_ == 1 || (transfer_cutout_draws_ & 0xFFF) == 0) {
+        if (transfer_cutout_draws_ == 1) {
           REXGPU_INFO("Transfer skip: {} draws narrower than their render targets left what they "
                       "overwrite out of the transfers",
                       transfer_cutout_draws_);
+        } else if ((transfer_cutout_draws_ & 0xFFF) == 0) {
+          REXGPU_DEBUG("Transfer skip: {} draws narrower than their render targets left what they "
+                       "overwrite out of the transfers",
+                       transfer_cutout_draws_);
         }
       }
     }
@@ -937,7 +1037,14 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
         ChangeOwnership(rt_keys[rt_bit_index], overwritten, rt_lengths_tiles[i] - overwritten,
                         interlock_barrier_only ? nullptr : &last_update_transfers_[rt_bit_index],
                         last_update_transfer_cutout());
+        if (!interlock_barrier_only &&
+            (REXCVAR_GET(gpu_transfer_report) || NativeSurfaces())) {
+          NoteNativeSurfaceTransfers(last_update_transfers_[rt_bit_index], rt_keys[rt_bit_index]);
+        }
       }
+    }
+    if (REXCVAR_GET(gpu_transfer_report)) {
+      ReportNativeSurfaceTransfers();
     }
     if (!interlock_barrier_only) {
       // What this update claimed, after its own ChangeOwnership calls bumped the generation.
@@ -1199,6 +1306,25 @@ void RenderTargetCache::GetResolveCopyDispatchesToDump(
   }
 }
 
+bool RenderTargetCache::IsResolveSourceNativeOnly(uint32_t base, uint32_t row_length,
+                                                  uint32_t rows, uint32_t pitch) const {
+  if (!IsDrawResolutionScaled() || GetPath() != Path::kHostRenderTargets) {
+    return false;
+  }
+  std::vector<ResolveCopyDumpRectangle> rectangles;
+  GetResolveCopyRectanglesToDump(base, row_length, rows, pitch, rectangles);
+  if (rectangles.empty()) {
+    return false;
+  }
+  for (const ResolveCopyDumpRectangle& rectangle : rectangles) {
+    assert_not_null(rectangle.render_target);
+    if (!rectangle.render_target->key().scale_native) {
+      return false;
+    }
+  }
+  return true;
+}
+
 bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
     const draw_util::ResolveInfo& resolve_info, Transfer::Rectangle& clear_rectangle_out,
     RenderTarget*& depth_render_target_out, std::vector<Transfer>& depth_transfers_out,
@@ -1245,7 +1371,8 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
   }
   uint32_t pitch_pixels =
       pitch_tiles_at_32bpp * (xenos::kEdramTileWidthSamples >> msaa_samples_x_log2);
-  uint32_t pitch_pixels_scaled = pitch_pixels * draw_resolution_scale_x();
+  const bool scale_native = IsScaleNativeForPitch(pitch_tiles_at_32bpp, msaa_samples);
+  uint32_t pitch_pixels_scaled = pitch_pixels * (scale_native ? 1 : draw_resolution_scale_x());
   uint32_t max_render_target_width = GetMaxRenderTargetWidth();
   if (pitch_pixels_scaled > max_render_target_width) {
     // TODO(Triang3l): If really needed for some game on some device, clamp the
@@ -1355,6 +1482,7 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
     depth_render_target_key.msaa_samples = host_msaa_samples;
     depth_render_target_key.is_depth = 1;
     depth_render_target_key.resource_format = resolve_info.depth_edram_info.format;
+    depth_render_target_key.scale_native = uint32_t(scale_native);
     depth_render_target = GetOrCreateRenderTarget(depth_render_target_key);
     if (!depth_render_target) {
       // Failed to create the depth render target, don't clear it.
@@ -1371,6 +1499,7 @@ bool RenderTargetCache::PrepareHostRenderTargetsResolveClear(
     color_render_target_key.is_depth = 0;
     color_render_target_key.resource_format = uint32_t(GetColorResourceFormat(
         xenos::ColorRenderTargetFormat(resolve_info.color_edram_info.format)));
+    color_render_target_key.scale_native = uint32_t(scale_native);
     color_render_target = GetOrCreateRenderTarget(color_render_target_key);
     if (!color_render_target) {
       // Failed to create the color render target, don't clear it.
@@ -1461,7 +1590,8 @@ bool RenderTargetCache::WouldOwnershipChangeRequireTransfers(RenderTargetKey des
   if (length_tiles == 0) {
     return false;
   }
-  bool host_depth_encoding_different = dest.is_depth && GetPath() == Path::kHostRenderTargets &&
+  bool host_depth_encoding_different = dest.is_depth && !dest.scale_native &&
+                                       GetPath() == Path::kHostRenderTargets &&
                                        IsHostDepthEncodingDifferent(dest.GetDepthFormat());
   auto would_require_transfers_in_extent = [&](uint32_t extent_start, uint32_t extent_end) -> bool {
     // The map contains consecutive ranges, merged if the adjacent ones are the
@@ -1517,7 +1647,8 @@ bool RenderTargetCache::IsRangeOwnedBy(RenderTargetKey dest, uint32_t length_til
   if (length_tiles == 0) {
     return true;
   }
-  bool host_depth_encoding_different = dest.is_depth && GetPath() == Path::kHostRenderTargets &&
+  bool host_depth_encoding_different = dest.is_depth && !dest.scale_native &&
+                                       GetPath() == Path::kHostRenderTargets &&
                                        IsHostDepthEncodingDifferent(dest.GetDepthFormat());
   auto owned_in_extent = [&](uint32_t extent_start, uint32_t extent_end) -> bool {
     // The map has no gaps and starts at 0: the range holding extent_start is the last one
@@ -1545,6 +1676,61 @@ bool RenderTargetCache::IsRangeOwnedBy(RenderTargetKey dest, uint32_t length_til
   return true;
 }
 
+int RenderTargetCache::OwnerMsaaSamplesLog2(uint32_t tile) const {
+  auto it = ownership_ranges_.upper_bound(tile);
+  if (it == ownership_ranges_.begin()) return -1;
+  --it;
+  if (tile >= it->second.end_tiles || it->second.render_target.IsEmpty()) return -1;
+  return int(it->second.render_target.msaa_samples);
+}
+
+void RenderTargetCache::NoteNativeSurfaceTransfers(std::vector<Transfer>& transfers,
+                                                   const RenderTargetKey& dest_key) {
+  auto kind_of = [](const RenderTargetKey& key) {
+    return native_surfaces::SurfaceKind{key.is_depth != 0, key.resource_format, uint32_t(key.msaa_samples)};
+  };
+  const native_surfaces::SurfaceKind dest_kind = kind_of(dest_key);
+  const bool drop = NativeSurfaces();
+  const bool report = REXCVAR_GET(gpu_transfer_report);
+  auto dropped_begin = std::remove_if(transfers.begin(), transfers.end(), [&](const Transfer& transfer) {
+    const native_surfaces::SurfaceKind source_kind = kind_of(transfer.source->key());
+    bool kept = !drop;
+    if (!kept) {
+      // Once per kind: the keep list is text, and a frame has many transfers.
+      const uint32_t pair = native_surfaces::PairKey(source_kind, dest_kind);
+      auto it = native_surface_keep_by_pair_.find(pair);
+      if (it == native_surface_keep_by_pair_.end()) {
+        const bool keep_it = native_surfaces::KeepTransfer(source_kind, dest_kind) ||
+                             native_surfaces::KeepByList(source_kind, dest_kind,
+                                                         REXCVAR_GET(gpu_native_surfaces_keep));
+        it = native_surface_keep_by_pair_.emplace(pair, keep_it).first;
+      }
+      kept = it->second;
+    }
+    if (report) {
+      (kept ? native_surface_kept_ : native_surface_dropped_)
+          .Record(source_kind, dest_kind, transfer.end_tiles - transfer.start_tiles);
+    }
+    return !kept;
+  });
+  transfers.erase(dropped_begin, transfers.end());
+}
+
+void RenderTargetCache::ReportNativeSurfaceTransfers() {
+  const auto now = std::chrono::steady_clock::now();
+  const double seconds = std::chrono::duration<double>(now - native_surface_last_report_).count();
+  if (seconds < 5.0) {
+    return;
+  }
+  native_surface_last_report_ = now;
+  if (!native_surface_kept_.empty()) {
+    REXGPU_INFO("TRANSFERS kept {}", native_surface_kept_.ReportAndReset(seconds));
+  }
+  if (!native_surface_dropped_.empty()) {
+    REXGPU_INFO("TRANSFERS dropped {}", native_surface_dropped_.ReportAndReset(seconds));
+  }
+}
+
 void RenderTargetCache::ChangeOwnership(RenderTargetKey dest, uint32_t start_tiles_base_relative,
                                         uint32_t length_tiles,
                                         std::vector<Transfer>* transfers_append_out,
@@ -1559,7 +1745,8 @@ void RenderTargetCache::ChangeOwnership(RenderTargetKey dest, uint32_t start_til
   ++ownership_generation_;
   uint32_t dest_pitch_tiles = dest.GetPitchTiles();
   bool dest_is_64bpp = dest.Is64bpp();
-  bool host_depth_encoding_different = dest.is_depth && GetPath() == Path::kHostRenderTargets &&
+  bool host_depth_encoding_different = dest.is_depth && !dest.scale_native &&
+                                       GetPath() == Path::kHostRenderTargets &&
                                        IsHostDepthEncodingDifferent(dest.GetDepthFormat());
   auto change_ownership_in_extent = [&](uint32_t extent_start, uint32_t extent_end) {
     // The map contains consecutive ranges, merged if the adjacent ones are the

@@ -55,6 +55,8 @@ class ImGuiDrawer : public WindowInputListener, public UIDrawer {
   // SetPresenter may be called from the destructor.
   void SetPresenter(Presenter* new_presenter);
   void SetImmediateDrawer(ImmediateDrawer* new_immediate_drawer);
+  // The drawer the dialogs draw with now (a renderer drawing itself can replace the presenter's).
+  ImmediateDrawer* immediate_drawer() const { return immediate_drawer_; }
   void SetPresenterAndImmediateDrawer(Presenter* new_presenter,
                                       ImmediateDrawer* new_immediate_drawer) {
     SetPresenter(new_presenter);

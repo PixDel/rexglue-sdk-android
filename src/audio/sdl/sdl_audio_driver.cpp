@@ -28,6 +28,9 @@
 #include <SDL3/SDL.h>
 
 REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
+REXCVAR_DEFINE_STRING(audio_dump_path, "", "Audio",
+                      "Tests: what goes to the audio endpoint (also while muted, and the silence of "
+                      "starved requests) appended to this file as raw interleaved 32-bit floats");
 
 namespace rex::audio {
 namespace {
@@ -42,6 +45,28 @@ void SetOutputTap(OutputTap tap, void* user) {
 }  // namespace rex::audio
 
 namespace rex::audio::sdl {
+namespace {
+// audio_dump_path: each endpoint's samples, on its audio callback's thread, in a file of its own
+// (the path, then ".1", ".2" ... in the order the endpoints first play).
+void DumpSamples(const void* driver, const float* data, int bytes) {
+  static std::mutex mutex;
+  static std::vector<std::pair<const void*, FILE*>> files;
+  const std::string& path = REXCVAR_GET(audio_dump_path);
+  if (path.empty()) return;
+  FILE* file = nullptr;
+  {
+    std::lock_guard lock(mutex);
+    for (auto& [d, f] : files) {
+      if (d == driver) file = f;
+    }
+    if (!file) {
+      file = std::fopen(fmt::format("{}.{}", path, files.size() + 1).c_str(), "wb");
+      files.emplace_back(driver, file);
+    }
+  }
+  if (file) std::fwrite(data, 1, size_t(bytes), file);
+}
+}  // namespace
 
 SDLAudioDriver::SDLAudioDriver(memory::Memory* memory, rex::thread::Semaphore* semaphore)
     : AudioDriver(memory), semaphore_(semaphore) {}
@@ -224,6 +249,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
         sdl_callback_count++;
       }
       std::memset(data, 0, len);
+      DumpSamples(driver, data, len);
       if (!SDL_PutAudioStreamData(stream, data, len)) {
         REXAPU_ERROR("SDL_PutAudioStreamData() failed while filling silence: {}", SDL_GetError());
         break;
@@ -234,7 +260,8 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
       auto buffer = driver->frames_queued_.front();
       driver->frames_queued_.pop();
       const OutputTap tap = g_tap.load();
-      if (REXCVAR_GET(audio_mute) && !tap) {
+      const bool dump = !REXCVAR_GET(audio_dump_path).empty();
+      if (REXCVAR_GET(audio_mute) && !tap && !dump) {
         std::memset(data, 0, len);
       } else {
         switch (driver->sdl_device_channels_) {
@@ -250,10 +277,9 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
             assert_unhandled_case(driver->sdl_device_channels_);
             break;
         }
-        if (tap) {
-          tap(driver, data, channel_samples_, driver->sdl_device_channels_, g_tap_user.load());
-          if (REXCVAR_GET(audio_mute)) std::memset(data, 0, len);
-        }
+        if (dump) DumpSamples(driver, data, len);
+        if (tap) tap(driver, data, channel_samples_, driver->sdl_device_channels_, g_tap_user.load());
+        if (REXCVAR_GET(audio_mute)) std::memset(data, 0, len);
       }
       if (!SDL_PutAudioStreamData(stream, data, len)) {
         REXAPU_ERROR("SDL_PutAudioStreamData() failed: {}", SDL_GetError());

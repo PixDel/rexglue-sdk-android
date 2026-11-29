@@ -114,11 +114,14 @@ REXCVAR_DEFINE_INT32(renderdoc_capture_frame, -1, "GPU",
                      "Tests: when the game runs under RenderDoc, the host frame after this guest frame is captured "
                      "(to renderdoc_capture_path).");
 REXCVAR_DEFINE_STRING(renderdoc_capture_path, "", "GPU", "Tests: RenderDoc capture file template.");
+REXCVAR_DEFINE_INT32(renderdoc_capture_count, 1, "GPU",
+                     "Tests: how many frames in a row from renderdoc_capture_frame on are captured, each in a file of its own.");
 
 namespace {
 void MaybeTriggerRenderDocCapture(uint64_t frame) {
   const int32_t at = REXCVAR_GET(renderdoc_capture_frame);
-  if (at < 0 || frame != uint64_t(at)) return;
+  const int32_t count = std::max(REXCVAR_GET(renderdoc_capture_count), 1);
+  if (at < 0 || frame < uint64_t(at) || frame >= uint64_t(at) + uint64_t(count)) return;
   static std::unique_ptr<rex::ui::RenderDocAPI> api = rex::ui::RenderDocAPI::CreateIfConnected();
   if (!api) {
     REXLOG_WARN("renderdoc_capture_frame: RenderDoc not attached");

@@ -39,6 +39,7 @@
 #include <rex/stream.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
+#include <rex/ui/renderdoc_api.h>
 
 REXCVAR_DEFINE_BOOL(vsync, true, "GPU", "Enable vertical sync");
 
@@ -108,6 +109,29 @@ REXCVAR_DEFINE_INT32(query_occlusion_fake_sample_count, 1000, "GPU",
                      "Fake sample count for occlusion queries")
     .range(1, 100000)
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
+REXCVAR_DEFINE_INT32(renderdoc_capture_frame, -1, "GPU",
+                     "Tests: when the game runs under RenderDoc, the host frame after this guest frame is captured "
+                     "(to renderdoc_capture_path).");
+REXCVAR_DEFINE_STRING(renderdoc_capture_path, "", "GPU", "Tests: RenderDoc capture file template.");
+
+namespace {
+void MaybeTriggerRenderDocCapture(uint64_t frame) {
+  const int32_t at = REXCVAR_GET(renderdoc_capture_frame);
+  if (at < 0 || frame != uint64_t(at)) return;
+  static std::unique_ptr<rex::ui::RenderDocAPI> api = rex::ui::RenderDocAPI::CreateIfConnected();
+  if (!api) {
+    REXLOG_WARN("renderdoc_capture_frame: RenderDoc not attached");
+    return;
+  }
+  if (!REXCVAR_GET(renderdoc_capture_path).empty()) {
+    api->api_1_0_0()->SetLogFilePathTemplate(REXCVAR_GET(renderdoc_capture_path).c_str());
+  }
+  api->api_1_0_0()->TriggerCapture();
+  REXLOG_INFO("renderdoc_capture_frame: capture triggered at guest frame {}", frame);
+}
+}  // namespace
+
 
 REXCVAR_DEFINE_BOOL(async_shader_compilation, true, "GPU",
                     "Compile shaders and create pipelines asynchronously in background "
@@ -1262,7 +1286,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
   // deliberately not shared with counter_ above, which also advances on
   // every vblank tick (see GraphicsSystem::MarkVblank) and would otherwise
   // double-count and inflate any FPS computed from it.
-  guest_frame_count_.fetch_add(1, std::memory_order_relaxed);
+  MaybeTriggerRenderDocCapture(guest_frame_count_.fetch_add(1, std::memory_order_relaxed) + 1);
   return true;
 }
 

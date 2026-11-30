@@ -1505,6 +1505,13 @@ bool Presenter::RequestPaintOrConnectionRecoveryViaWindow(bool force_ui_thread_p
   // theoretically. For safety, check whether the window exists unconditionally.
   assert_not_null(window_);
   assert_not_null(surface_);
+#if !REX_PLATFORM_WIN32
+  // A paint asked for at the next tick is usually pending already while a frame rate cap holds the UI back: the
+  // tick must still come at once for a guest frame (WaitForUITickFromUIThread sleeps until it).
+  if (force_ui_thread_paint_tick) {
+    ForceUIThreadPaintTick();
+  }
+#endif
   if (ui_thread_paint_requested_.exchange(true, std::memory_order_relaxed)) {
     // Invalidation pending already, no need to do it twice.
     return false;
@@ -1693,6 +1700,14 @@ void Presenter::WaitForUITickFromUIThread() {
     }
     dxgi_ui_tick_signal_condition_.wait(dxgi_ui_tick_lock);
   }
+#else
+  if (!AreUITicksNeededFromUIThread()) {
+    return;
+  }
+  // Until a guest frame or a UI change asks for a paint, at most 4 ms (UI animations up to 250 Hz).
+  std::unique_lock<std::mutex> lock(ui_tick_mutex_);
+  ui_tick_condition_.wait_for(lock, std::chrono::milliseconds(4), [this] { return ui_tick_force_requested_; });
+  ui_tick_force_requested_ = false;
 #endif  // XE_PLATFORM
 }
 
@@ -1707,6 +1722,12 @@ void Presenter::ForceUIThreadPaintTick() {
   // measured) and gets replaced by the next one: with an ImGui dialog open, a 120 FPS guest was
   // presented at only ~85-90 FPS with 20-35ms gaps.
   dxgi_ui_tick_signal_condition_.notify_all();
+#else
+  {
+    std::scoped_lock<std::mutex> lock(ui_tick_mutex_);
+    ui_tick_force_requested_ = true;
+  }
+  ui_tick_condition_.notify_all();
 #endif  // XE_PLATFORM
 }
 

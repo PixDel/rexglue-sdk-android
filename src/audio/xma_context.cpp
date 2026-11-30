@@ -22,6 +22,9 @@
 #include <rex/dbg.h>
 #include <rex/logging.h>
 #include <rex/memory/ring_buffer.h>
+#include <rex/system/xthread.h>
+#include <map>
+#include <mutex>
 #include <rex/platform.h>
 #include <rex/stream.h>
 
@@ -51,6 +54,17 @@ struct XmaStats {
 };
 std::array<XmaStats, 512> g_xma_stats;
 std::atomic<int64_t> g_xma_stats_last_ms{0};
+std::mutex g_xma_kicker_mutex;
+std::map<uint32_t, uint32_t> g_xma_kickers;  // guest thread entry point (0: a host thread) -> Work calls
+
+void CountXmaKicker() {
+  uint32_t entry = 0;
+  if (system::XThread::IsInThread()) {
+    entry = system::XThread::GetCurrentThread()->creation_params()->start_address;
+  }
+  std::lock_guard lock(g_xma_kicker_mutex);
+  ++g_xma_kickers[entry];
+}
 
 void ReportXmaStats() {
   const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
@@ -62,6 +76,13 @@ void ReportXmaStats() {
     return;
   }
   if (now - last < 5000 || !g_xma_stats_last_ms.compare_exchange_strong(last, now)) return;
+  {
+    std::lock_guard lock(g_xma_kicker_mutex);
+    for (const auto& [entry, count] : g_xma_kickers) {
+      REXAPU_INFO("XMA stats: {} decodes from thread @{:08X}", count, entry);
+    }
+    g_xma_kickers.clear();
+  }
   for (size_t i = 0; i < g_xma_stats.size(); ++i) {
     auto& st = g_xma_stats[i];
     const uint32_t kicks = st.kicks.exchange(0);
@@ -151,6 +172,7 @@ bool XmaContext::Work() {
     if (!stats) return;
     auto& st = g_xma_stats[id()];
     st.kicks++;
+    CountXmaKicker();
     const size_t cap = output_rb.capacity();
     const size_t written = cap ? (output_rb.write_offset() + cap - stats_write_start) % cap : 0;
     st.blocks += uint32_t(written / kOutputBytesPerBlock);

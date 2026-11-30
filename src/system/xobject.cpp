@@ -83,11 +83,19 @@ void RecordGuestWait(const char* kind, int64_t requested_ms, uint64_t taken_ns, 
   static std::mutex mutex;
   static std::map<std::string, Entry> entries;
   static auto last_log = std::chrono::steady_clock::now();
-  char thread_name[32] = {};
+  // The guest thread's name and entry point (the same on every host; pthread names are cut to 15
+  // characters and Windows has none here).
+  std::string key = kind;
+  if (XThread::IsInThread()) {
+    const XThread* thread = XThread::GetCurrentThread();
+    key += fmt::format(" {} @{:08X}", thread->name().substr(0, 15), thread->creation_params()->start_address);
+  } else {
+    char thread_name[32] = {};
 #ifndef _WIN32
-  pthread_getname_np(pthread_self(), thread_name, sizeof(thread_name));
+    pthread_getname_np(pthread_self(), thread_name, sizeof(thread_name));
 #endif
-  std::string key = std::string(kind) + " " + thread_name;
+    key += std::string(" ") + thread_name;
+  }
   std::lock_guard<std::mutex> lock(mutex);
   Entry& e = entries[key];
   ++e.count;

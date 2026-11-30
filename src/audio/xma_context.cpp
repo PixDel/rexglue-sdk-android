@@ -18,6 +18,7 @@
 #include <rex/audio/xma/context.h>
 #include <rex/audio/xma/decoder.h>
 #include <rex/audio/xma/helpers.h>
+#include <rex/chrono/clock.h>
 #include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/logging.h>
@@ -76,6 +77,17 @@ void ReportXmaStats() {
     return;
   }
   if (now - last < 5000 || !g_xma_stats_last_ms.compare_exchange_strong(last, now)) return;
+  {
+    // The guest clock's pace against the host's (a guest that times its kicks by mftb).
+    static uint64_t last_guest_ticks = 0;
+    const uint64_t guest_ticks = chrono::Clock::QueryGuestTickCount();
+    if (last_guest_ticks) {
+      REXAPU_INFO("XMA stats: guest clock {:.3f} MHz over {} ms (guest frequency {} Hz, host {} Hz)",
+                  double(guest_ticks - last_guest_ticks) / double(now - last) / 1000.0, now - last,
+                  chrono::Clock::guest_tick_frequency(), chrono::Clock::QueryHostTickFrequency());
+    }
+    last_guest_ticks = guest_ticks;
+  }
   {
     std::lock_guard lock(g_xma_kicker_mutex);
     for (const auto& [entry, count] : g_xma_kickers) {

@@ -13,12 +13,15 @@
 #pragma GCC diagnostic ignored "-Wunused-parameter"
 
 #include <algorithm>
+#include <thread>
 #include <atomic>
 #include <chrono>
 #include <memory>
 #include <vector>
 
 #include <rex/chrono/clock.h>
+#include <rex/cvar.h>
+#include <rex/platform.h>
 #include <rex/dbg.h>
 #include <rex/kernel/xboxkrnl/private.h>
 #include <rex/kernel/xboxkrnl/threading.h>
@@ -389,8 +392,27 @@ u32 KeDelayExecutionThread_entry(u32 processor_mode, u32 alertable, mapped_u64 i
   return result;
 }
 
+// A guest's SwitchToThread / NtYieldExecution, often called in a loop while a job finishes (Spyro's Adventure's
+// "Game Master" thread: a third of its time in sched_yield on the Ayn Thor, on a big core the renderer needs,
+// 2026-11-30). yield_sleep_us > 0 sleeps that long instead of a bare yield, which on a phone gives the core away
+// for real (sched_yield returns at once when nothing else waits on that core).
+// Android: 100 us by default (the Thor, SSA with the native renderer: the same frame rate, 1 % lows 46.6-49 against
+// 44-48, the Game Master thread's CPU time down by two thirds).
+#if REX_PLATFORM_ANDROID
+REXCVAR_DEFINE_INT32(yield_sleep_us, 100, "Kernel",
+#else
+REXCVAR_DEFINE_INT32(yield_sleep_us, 0, "Kernel",
+#endif
+                     "NtYieldExecution sleeps this many microseconds instead of yielding (0: yields)")
+    .range(0, 1000)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 u32 NtYieldExecution_entry() {
-  rex::thread::MaybeYield();
+  if (const int32_t us = REXCVAR_GET(yield_sleep_us); us > 0) {
+    std::this_thread::sleep_for(std::chrono::microseconds(us));
+  } else {
+    rex::thread::MaybeYield();
+  }
   return X_STATUS_SUCCESS;
 }
 

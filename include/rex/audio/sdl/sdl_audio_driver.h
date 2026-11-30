@@ -11,7 +11,10 @@
 
 #pragma once
 
+#include <atomic>
+#include <condition_variable>
 #include <mutex>
+#include <thread>
 #include <queue>
 #include <stack>
 
@@ -62,6 +65,17 @@ class SDLAudioDriver : public AudioDriver {
   std::queue<float*> frames_queued_ = {};
   std::stack<float*> frames_unused_ = {};
   std::mutex frames_mutex_ = {};
+
+  // audio_pace_frames: the guest's frames are let go one by one, a frame's time apart, instead of all
+  // those one request took at once (see ReleaseFrame).
+  void ReleaseFrame();
+  void PacerMain();
+  bool pacing_ = false;
+  std::thread pacer_;
+  std::mutex pacer_mutex_;
+  std::condition_variable pacer_cv_;
+  uint32_t pacer_pending_ = 0;
+  bool pacer_stop_ = false;
 };
 
 }  // namespace rex::audio::sdl

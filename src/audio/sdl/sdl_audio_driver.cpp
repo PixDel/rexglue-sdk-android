@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <atomic>
 #include <cmath>
 #include <cstring>
@@ -36,6 +37,19 @@ REXCVAR_DEFINE_INT32(audio_device_sample_frames, 0, "Audio",
                      "Samples the output asks for per request (0 = the system's choice; SDL takes 20 ms, 960 "
                      "samples, on Android). Tests the guest's frame bursts: each request lets the game render "
                      "that many 256-sample frames back to back")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+// A request of the output takes several of the guest's 256-sample frames at once (960 samples on Android, four
+// frames), and each one taken let the guest make its next frame right away: four frames back to back. Giants mixes
+// its sound on another thread, 1024 samples ahead in a ring of four frames, and that burst played the whole ring
+// before the mixer came round to refill it: 40 % of the frames were the ones of 1024 samples before (crackling,
+// Ayn Thor, 2026-11-30; on the PC the output takes 480 samples, two frames, and nothing repeated).
+#if REX_PLATFORM_ANDROID
+REXCVAR_DEFINE_BOOL(audio_pace_frames, true, "Audio",
+#else
+REXCVAR_DEFINE_BOOL(audio_pace_frames, false, "Audio",
+#endif
+                    "Let the guest make its frames one at a time, a frame's time apart, not as many at once as "
+                    "the output took")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(audio_channels, "auto", "Audio",
                       "Output channels: auto (5.1 on a surround device, else stereo) or stereo "
@@ -120,6 +134,8 @@ bool SDLAudioDriver::Initialize() {
     return false;
   }
   sdl_initialized_ = true;
+  pacing_ = REXCVAR_GET(audio_pace_frames);
+  if (pacing_) pacer_ = std::thread([this] { PacerMain(); });
 
   SDL_AudioSpec desired_spec = {};
   SDL_AudioSpec obtained_spec = {};
@@ -257,7 +273,49 @@ uint32_t SDLAudioDriver::wanted_queued_frames() const {
   return wanted_queued_frames_;
 }
 
+void SDLAudioDriver::ReleaseFrame() {
+  if (!pacing_) {
+    auto ret = semaphore_->Release(1, nullptr);
+    assert_true(ret);
+    return;
+  }
+  {
+    std::lock_guard lock(pacer_mutex_);
+    ++pacer_pending_;
+  }
+  pacer_cv_.notify_one();
+}
+
+void SDLAudioDriver::PacerMain() {
+  rex::thread::set_current_thread_name("Audio Pacer");
+  using clock = std::chrono::steady_clock;
+  const auto frame_time = std::chrono::nanoseconds(1000000000ll * channel_samples_ / frame_frequency_);
+  auto next = clock::now();
+  std::unique_lock lock(pacer_mutex_);
+  while (true) {
+    pacer_cv_.wait(lock, [this] { return pacer_stop_ || pacer_pending_; });
+    if (pacer_stop_) break;
+    // Behind by more than a request's worth: let them go at once rather than fall further behind.
+    const bool catch_up = pacer_pending_ > 4;
+    --pacer_pending_;
+    lock.unlock();
+    semaphore_->Release(1, nullptr);
+    const auto now = clock::now();
+    next = std::max(next + frame_time, now - frame_time);
+    if (!catch_up && next > now) std::this_thread::sleep_until(next);
+    lock.lock();
+  }
+}
+
 void SDLAudioDriver::Shutdown() {
+  if (pacer_.joinable()) {
+    {
+      std::lock_guard lock(pacer_mutex_);
+      pacer_stop_ = true;
+    }
+    pacer_cv_.notify_one();
+    pacer_.join();
+  }
 #if REX_PLATFORM_ANDROID
   SDL_RemoveEventWatch(AppStateWatch, this);
 #endif
@@ -354,8 +412,7 @@ void SDLAudioDriver::SDLCallback(void* userdata, SDL_AudioStream* stream, int ad
       }
       driver->frames_unused_.push(buffer);
 
-      auto ret = driver->semaphore_->Release(1, nullptr);
-      assert_true(ret);
+      driver->ReleaseFrame();
       additional_amount -= len;
     }
   }

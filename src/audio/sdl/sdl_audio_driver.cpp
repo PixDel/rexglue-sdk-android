@@ -32,6 +32,11 @@ REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
 REXCVAR_DEFINE_STRING(audio_dump_path, "", "Audio",
                       "Tests: what goes to the audio endpoint (also while muted, and the silence of "
                       "starved requests) appended to this file as raw interleaved 32-bit floats");
+REXCVAR_DEFINE_INT32(audio_device_sample_frames, 0, "Audio",
+                     "Samples the output asks for per request (0 = the system's choice; SDL takes 20 ms, 960 "
+                     "samples, on Android). Tests the guest's frame bursts: each request lets the game render "
+                     "that many 256-sample frames back to back")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 REXCVAR_DEFINE_STRING(audio_channels, "auto", "Audio",
                       "Output channels: auto (5.1 on a surround device, else stereo) or stereo "
                       "(always mixes 5.1 down to two channels, e.g. for headphones on an output "
@@ -103,6 +108,9 @@ bool SDLCALL SDLAudioDriver::AppStateWatch(void* userdata, SDL_Event* event) {
 bool SDLAudioDriver::Initialize() {
   // Set audio category for proper OS audio handling
   SDL_SetHint(SDL_HINT_AUDIO_CATEGORY, "playback");
+  if (const int32_t frames = REXCVAR_GET(audio_device_sample_frames); frames > 0) {
+    SDL_SetHint(SDL_HINT_AUDIO_DEVICE_SAMPLE_FRAMES, std::to_string(frames).c_str());
+  }
 
   // Set app name for audio device identification
   SDL_SetAppMetadataProperty(SDL_PROP_APP_METADATA_NAME_STRING, "rexglue");

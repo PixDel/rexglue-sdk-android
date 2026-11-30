@@ -10,11 +10,15 @@
 */
 
 #include <algorithm>
+#include <array>
+#include <atomic>
+#include <chrono>
 #include <cstring>
 
 #include <rex/audio/xma/context.h>
 #include <rex/audio/xma/decoder.h>
 #include <rex/audio/xma/helpers.h>
+#include <rex/cvar.h>
 #include <rex/dbg.h>
 #include <rex/logging.h>
 #include <rex/memory/ring_buffer.h>
@@ -36,7 +40,39 @@ extern "C" {
 // Credits for most of this code goes to:
 // https://github.com/koolkdev/libertyv/blob/master/libav_wrapper/xma2dec.c
 
+REXCVAR_DEFINE_BOOL(xma_stats, false, "Audio",
+                    "Tests: every 5 s, per busy XMA context, its kicks, decoded output blocks and the kicks that "
+                    "found no room or no input");
+
 namespace rex::audio {
+namespace {
+struct XmaStats {
+  std::atomic<uint32_t> kicks{0}, blocks{0}, no_room{0}, no_input{0}, out_blocks{0}, sdc{0}, padding{0};
+};
+std::array<XmaStats, 512> g_xma_stats;
+std::atomic<int64_t> g_xma_stats_last_ms{0};
+
+void ReportXmaStats() {
+  const int64_t now = std::chrono::duration_cast<std::chrono::milliseconds>(
+                          std::chrono::steady_clock::now().time_since_epoch())
+                          .count();
+  int64_t last = g_xma_stats_last_ms.load();
+  if (!last) {
+    g_xma_stats_last_ms.compare_exchange_strong(last, now);
+    return;
+  }
+  if (now - last < 5000 || !g_xma_stats_last_ms.compare_exchange_strong(last, now)) return;
+  for (size_t i = 0; i < g_xma_stats.size(); ++i) {
+    auto& st = g_xma_stats[i];
+    const uint32_t kicks = st.kicks.exchange(0);
+    if (!kicks) continue;
+    REXAPU_INFO("XMA stats ctx {}: {} kicks, {} blocks out, {} no room, {} no input (buffer {} blocks, sdc {}, "
+                "padding {}) in {} ms",
+                i, kicks, st.blocks.exchange(0), st.no_room.exchange(0), st.no_input.exchange(0),
+                st.out_blocks.load(), st.sdc.load(), st.padding.load(), now - last);
+  }
+}
+}  // namespace
 
 using stream::BitStream;
 
@@ -109,6 +145,22 @@ bool XmaContext::Work() {
   }
 
   memory::RingBuffer output_rb = PrepareOutputRingBuffer(&data);
+  const bool stats = REXCVAR_GET(xma_stats) && id() < g_xma_stats.size();
+  const size_t stats_write_start = output_rb.write_offset();
+  auto stats_done = [&](bool no_room) {
+    if (!stats) return;
+    auto& st = g_xma_stats[id()];
+    st.kicks++;
+    const size_t cap = output_rb.capacity();
+    const size_t written = cap ? (output_rb.write_offset() + cap - stats_write_start) % cap : 0;
+    st.blocks += uint32_t(written / kOutputBytesPerBlock);
+    if (no_room) st.no_room++;
+    if (!data.IsAnyInputBufferValid()) st.no_input++;
+    st.out_blocks = data.output_buffer_block_count;
+    st.sdc = data.subframe_decode_count;
+    st.padding = data.output_buffer_padding;
+    ReportXmaStats();
+  };
 
   // Consume-only context: no input, just drain remaining subframes.
   if (data.IsConsumeOnlyContext()) {
@@ -131,6 +183,7 @@ bool XmaContext::Work() {
       static_cast<int32_t>(effective_sdc) + data.output_buffer_padding;
 
   if (minimum_subframe_decode_count > remaining_subframe_blocks_in_output_buffer_) {
+    stats_done(true);
     StoreContextMerged(data, initial_data, context_ptr);
     return true;
   }
@@ -150,6 +203,7 @@ bool XmaContext::Work() {
     data.output_buffer_valid = 0;
   }
 
+  stats_done(false);
   StoreContextMerged(data, initial_data, context_ptr);
   return true;
 }

@@ -318,6 +318,13 @@ void XmaDecoder::WriteRegister(uint32_t addr, uint32_t value) {
         auto& context = contexts_[context_id];
         if (context.Work()) {
           context.SignalWorkDone();
+        } else {
+          // The worker thread took this context first (it saw it enabled) and may still be
+          // decoding: wait for it, so the kick returns with the output written, as it does when
+          // decoded here. Without this the game read its stream before the data was there and
+          // its voice replayed old blocks: Giants' title music on the Ayn Thor, where a decode
+          // takes long enough for the worker to win often, repeated 40 % of its frames.
+          context.Block(false);
         }
       }
     }

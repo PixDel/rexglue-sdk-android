@@ -525,7 +525,14 @@ void XmaContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
   fresh.input_buffer_read_offset = data.input_buffer_read_offset;
   fresh.error_status = data.error_status;
   fresh.current_buffer = data.current_buffer;
-  fresh.output_buffer_read_offset = data.output_buffer_read_offset;
+  // The output read offset is the game's: it moves it on as its voice plays, also while a decode
+  // runs. Only a reset here (ClearLocked) changes it on this side. Writing back the value read
+  // when the decode started took back what the voice had played meanwhile: the decoder then saw
+  // a fuller buffer, wrote less, and the voice played its 16 blocks again. Giants' title music
+  // on the Ayn Thor, where a decode takes longer: 40 % of its frames repeated (2026-11-30).
+  if (data.output_buffer_read_offset != initial_data.output_buffer_read_offset) {
+    fresh.output_buffer_read_offset = data.output_buffer_read_offset;
+  }
 
   fresh.Store(context_ptr);
 }

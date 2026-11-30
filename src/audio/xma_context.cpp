@@ -23,6 +23,7 @@
 #include <rex/dbg.h>
 #include <rex/logging.h>
 #include <rex/memory/ring_buffer.h>
+#include <rex/system/thread_state.h>
 #include <rex/system/xthread.h>
 #include <map>
 #include <mutex>
@@ -58,13 +59,27 @@ std::atomic<int64_t> g_xma_stats_last_ms{0};
 std::mutex g_xma_kicker_mutex;
 std::map<uint32_t, uint32_t> g_xma_kickers;  // guest thread entry point (0: a host thread) -> Work calls
 
-void CountXmaKicker() {
+std::map<std::string, uint32_t> g_xma_kick_chains;  // guest call chain of the decodes -> count
+
+void CountXmaKicker(memory::Memory* memory) {
   uint32_t entry = 0;
+  std::string chain;
   if (system::XThread::IsInThread()) {
     entry = system::XThread::GetCurrentThread()->creation_params()->start_address;
+    // The guest's call chain: lr, then each frame's saved lr (at -8 of the frame the back chain points to).
+    const PPCContext* c = runtime::current_ppc_context();
+    chain = fmt::format("{:08X}", uint32_t(c->lr));
+    uint32_t sp = c->r1.u32;
+    for (int i = 0; i < 8 && sp; ++i) {
+      const uint32_t back = memory::load_and_swap<uint32_t>(memory->TranslateVirtual(sp));
+      if (!back || back <= sp) break;
+      chain += fmt::format(" < {:08X}", memory::load_and_swap<uint32_t>(memory->TranslateVirtual(back - 8)));
+      sp = back;
+    }
   }
   std::lock_guard lock(g_xma_kicker_mutex);
   ++g_xma_kickers[entry];
+  if (!chain.empty()) ++g_xma_kick_chains[chain];
 }
 
 void ReportXmaStats() {
@@ -94,6 +109,10 @@ void ReportXmaStats() {
       REXAPU_INFO("XMA stats: {} decodes from thread @{:08X}", count, entry);
     }
     g_xma_kickers.clear();
+    for (const auto& [chain, count] : g_xma_kick_chains) {
+      REXAPU_INFO("XMA stats: {} decodes via {}", count, chain);
+    }
+    g_xma_kick_chains.clear();
   }
   for (size_t i = 0; i < g_xma_stats.size(); ++i) {
     auto& st = g_xma_stats[i];
@@ -184,7 +203,7 @@ bool XmaContext::Work() {
     if (!stats) return;
     auto& st = g_xma_stats[id()];
     st.kicks++;
-    CountXmaKicker();
+    CountXmaKicker(memory());
     const size_t cap = output_rb.capacity();
     const size_t written = cap ? (output_rb.write_offset() + cap - stats_write_start) % cap : 0;
     st.blocks += uint32_t(written / kOutputBytesPerBlock);

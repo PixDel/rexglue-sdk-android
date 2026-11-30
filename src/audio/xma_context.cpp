@@ -65,14 +65,18 @@ void CountXmaKicker(memory::Memory* memory) {
   uint32_t entry = 0;
   std::string chain;
   if (system::XThread::IsInThread()) {
-    entry = system::XThread::GetCurrentThread()->creation_params()->start_address;
+    auto* thread = system::XThread::GetCurrentThread();
+    entry = thread->creation_params()->start_address;
+    const auto* kthread = thread->guest_object<system::X_KTHREAD>();
+    const uint32_t stack_low = kthread->stack_limit, stack_high = kthread->stack_base;
     // The guest's call chain: lr, then each frame's saved lr (at -8 of the frame the back chain points to).
     const PPCContext* c = runtime::current_ppc_context();
     chain = fmt::format("{:08X}", uint32_t(c->lr));
     uint32_t sp = c->r1.u32;
-    for (int i = 0; i < 8 && sp; ++i) {
+    auto on_stack = [&](uint32_t a) { return a >= stack_low && a + 4 <= stack_high; };
+    for (int i = 0; i < 8 && on_stack(sp); ++i) {
       const uint32_t back = memory::load_and_swap<uint32_t>(memory->TranslateVirtual(sp));
-      if (!back || back <= sp) break;
+      if (!on_stack(back) || back <= sp) break;
       chain += fmt::format(" < {:08X}", memory::load_and_swap<uint32_t>(memory->TranslateVirtual(back - 8)));
       sp = back;
     }

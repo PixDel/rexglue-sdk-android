@@ -1068,6 +1068,14 @@ class Presenter {
   std::condition_variable dxgi_ui_tick_signal_condition_;
 
   std::thread dxgi_ui_tick_thread_;
+#else
+  // Other platforms (Android, Linux): no vblank to wait for. WaitForUITickFromUIThread sleeps on this until
+  // ForceUIThreadPaintTick (a new guest frame, a UI change) or a few milliseconds; without it a frame rate
+  // cap's skipped paints re-requested themselves at once and the UI thread spun a whole core (the Ayn Thor's
+  // fastest one, in clock_gettime, 2026-11-30).
+  std::mutex ui_tick_mutex_;
+  std::condition_variable ui_tick_condition_;
+  bool ui_tick_force_requested_ = false;
 #endif  // XE_PLATFORM
 };
 

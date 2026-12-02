@@ -6,6 +6,7 @@
 // real frame follows on the next refresh of the display (FIFO present). The shaders come from the
 // user's own Lossless.dll (frame_generation_dll), read and translated at runtime.
 
+#include <rex/ui/overlay/debug_overlay.h>
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
@@ -387,6 +388,7 @@ std::shared_ptr<VulkanPresenter::GuestOutputImage> VulkanPresenter::FrameGenerat
     fg.output_general = false;
   }
   if (!generated) return real;
+  CountGeneratedFrame();  // the debug overlay's rate of generated frames
   fg.pending_real = real;
   frame_generation_paint_again_ = true;
   return fg.output;

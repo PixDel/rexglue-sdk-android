@@ -17,6 +17,11 @@
 
 namespace rex::ui {
 
+// Frames a frame generation showed between the game's own (Lossless Scaling's in the Vulkan presenter or in
+// NativeXRenderer, FSR 3.1's): whoever shows one counts it, the debug overlay shows their rate next to the game's.
+void CountGeneratedFrame();
+uint64_t GeneratedFrameCount();
+
 struct FrameStats {
   double frame_time_ms = 0;
   double fps = 0;
@@ -42,6 +47,10 @@ class DebugOverlayDialog : public ImGuiDialog {
   std::array<float, kFrameHistorySize> frame_time_history_{};
   size_t frame_history_idx_ = 0;
 #endif
+  // The generated frames' rate, measured over about half a second.
+  uint64_t generated_last_ = 0;
+  double generated_last_time_ = 0.0;
+  double generated_fps_ = 0.0;
 };
 
 }  // namespace rex::ui

@@ -12,12 +12,21 @@
 #include <rex/ui/overlay/debug_overlay.h>
 #include <rex/version.h>
 #include <imgui.h>
+#include <atomic>
+#include <chrono>
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
 #include <rex/perf/counter.h>
 #include <cinttypes>
 #endif
 
 namespace rex::ui {
+
+namespace {
+std::atomic<uint64_t> g_generated_frames{0};
+}  // namespace
+
+void CountGeneratedFrame() { g_generated_frames.fetch_add(1, std::memory_order_relaxed); }
+uint64_t GeneratedFrameCount() { return g_generated_frames.load(std::memory_order_relaxed); }
 
 DebugOverlayDialog::DebugOverlayDialog(ImGuiDrawer* imgui_drawer, FrameStatsProvider stats_provider)
     : ImGuiDialog(imgui_drawer), stats_provider_(std::move(stats_provider)) {}
@@ -29,14 +38,32 @@ void DebugOverlayDialog::OnDraw(ImGuiIO& io) {
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS
   ImGui::SetNextWindowSize(ImVec2(280, 280), ImGuiCond_FirstUseEver);
 #else
-  ImGui::SetNextWindowSize(ImVec2(220, 60), ImGuiCond_FirstUseEver);
+  ImGui::SetNextWindowSize(ImVec2(220, 90), ImGuiCond_FirstUseEver);
 #endif
   ImGui::SetNextWindowBgAlpha(0.5f);
   if (ImGui::Begin("Debug##overlay", nullptr, ImGuiWindowFlags_NoCollapse)) {
     if (stats_provider_) {
       auto stats = stats_provider_();
+      // With frame generation: the game's real frames, the generated ones between them and what is shown.
+      const double now =
+          std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count();
+      const uint64_t generated = GeneratedFrameCount();
+      if (generated_last_time_ == 0.0) {
+        generated_last_time_ = now;
+        generated_last_ = generated;
+      } else if (now - generated_last_time_ >= 0.5) {
+        generated_fps_ = double(generated - generated_last_) / (now - generated_last_time_);
+        generated_last_time_ = now;
+        generated_last_ = generated;
+      }
       if (stats.frame_count > 0) {
-        ImGui::Text("Guest: %.1f FPS (%.2f ms)", stats.fps, stats.frame_time_ms);
+        if (generated_fps_ >= 0.5) {
+          ImGui::Text("Real: %.1f FPS (%.2f ms)", stats.fps, stats.frame_time_ms);
+          ImGui::Text("Generated: +%.1f FPS", generated_fps_);
+          ImGui::Text("Shown: %.1f FPS", stats.fps + generated_fps_);
+        } else {
+          ImGui::Text("Guest: %.1f FPS (%.2f ms)", stats.fps, stats.frame_time_ms);
+        }
       }
     }
 #ifdef REXGLUE_ENABLE_PERF_COUNTERS

@@ -28,6 +28,9 @@
 #include <rex/platform.h>
 #include <rex/perf/counter.h>
 #include <SDL3/SDL.h>
+#if REX_PLATFORM_ANDROID
+#include <sys/resource.h>
+#endif
 
 REXCVAR_DEFINE_BOOL(audio_mute, false, "Audio", "Mute audio output");
 REXCVAR_DEFINE_STRING(audio_dump_path, "", "Audio",
@@ -51,6 +54,8 @@ REXCVAR_DEFINE_BOOL(audio_pace_frames, false, "Audio",
                     "Let the guest make its frames one at a time, a frame's time apart, not as many at once as "
                     "the output took")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DEFINE_BOOL(audio_pace_stats, false, "Audio",
+                    "Log the audio pacer's releases, hurries and late wakeups every 10 s (diagnostics)");
 REXCVAR_DEFINE_STRING(audio_channels, "auto", "Audio",
                       "Output channels: auto (5.1 on a surround device, else stereo) or stereo "
                       "(always mixes 5.1 down to two channels, e.g. for headphones on an output "
@@ -288,21 +293,44 @@ void SDLAudioDriver::ReleaseFrame() {
 
 void SDLAudioDriver::PacerMain() {
   rex::thread::set_current_thread_name("Audio Pacer");
+#if REX_PLATFORM_ANDROID
+  // Android's urgent audio priority (THREAD_PRIORITY_URGENT_AUDIO): a late wakeup of this thread lets frames go
+  // in bursts, the game then plays its mix ring through before its mixer refills it (repeated blocks, crackle).
+  const int priority_result = setpriority(PRIO_PROCESS, 0, -19);
+  REXAPU_INFO("Audio pacer: urgent audio priority {}", priority_result == 0 ? "set" : "refused");
+#endif
   using clock = std::chrono::steady_clock;
   const auto frame_time = std::chrono::nanoseconds(1000000000ll * channel_samples_ / frame_frequency_);
   auto next = clock::now();
+  // audio_pace_stats: every 10 s, how many frames went out, how many in a hurry (behind), the most waiting at
+  // once and the latest wakeup.
+  const bool stats = REXCVAR_GET(audio_pace_stats);
+  auto stats_since = clock::now();
+  uint32_t released = 0, hurried = 0, most_pending = 0;
+  double latest_ms = 0.0;
   std::unique_lock lock(pacer_mutex_);
   while (true) {
     pacer_cv_.wait(lock, [this] { return pacer_stop_ || pacer_pending_; });
     if (pacer_stop_) break;
-    // Behind by more than a request's worth: let them go at once rather than fall further behind.
-    const bool catch_up = pacer_pending_ > 4;
+    most_pending = std::max(most_pending, pacer_pending_);
+    // Behind: twice the rate until caught up, never a burst (a burst is what made the game repeat its mix).
+    const bool behind = pacer_pending_ > 2;
     --pacer_pending_;
     lock.unlock();
     semaphore_->Release(1, nullptr);
+    ++released;
+    hurried += behind ? 1 : 0;
     const auto now = clock::now();
-    next = std::max(next + frame_time, now - frame_time);
-    if (!catch_up && next > now) std::this_thread::sleep_until(next);
+    latest_ms = std::max(latest_ms, std::chrono::duration<double, std::milli>(now - next).count());
+    next = std::max(next + (behind ? frame_time / 2 : frame_time), now - frame_time);
+    if (next > now) std::this_thread::sleep_until(next);
+    if (stats && now - stats_since >= std::chrono::seconds(10)) {
+      REXAPU_INFO("Audio pacer: {} frames in 10 s, {} behind, most waiting {}, latest wakeup {:.1f} ms", released,
+                  hurried, most_pending, latest_ms);
+      stats_since = now;
+      released = hurried = most_pending = 0;
+      latest_ms = 0.0;
+    }
     lock.lock();
   }
 }

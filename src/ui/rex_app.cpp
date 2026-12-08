@@ -371,6 +371,20 @@ bool ReXApp::SetupPresentation() {
       window_->SetFullscreen(rex::string::from_string<bool>(value, false));
     }
   });
+  // The settings menu changes these while the game runs: the presenter takes them at its next
+  // paint. Deferred: the callback runs inside the cvar change, maybe from the UI thread itself.
+  for (const char* name : {"present_effect", "present_cas_additional_sharpness",
+                           "present_fsr_max_upsampling_passes", "present_fsr_sharpness_reduction",
+                           "present_fsr_quality_mode", "present_dither"}) {
+    rex::cvar::RegisterChangeCallback(name, [this](std::string_view, std::string_view) {
+      app_context().CallInUIThreadDeferred([this]() {
+        auto* graphics_system = config_.graphics.get();
+        if (graphics_system && graphics_system->presenter()) {
+          graphics_system->presenter()->ReloadGuestOutputPaintConfigFromUIThread();
+        }
+      });
+    });
+  }
   window_->Open();
   if (REXCVAR_GET(hide_idle_cursor)) {
     window_->SetCursorAutoHideDelayMs(3000);

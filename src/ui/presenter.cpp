@@ -85,7 +85,7 @@ REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter",
 REXCVAR_DEFINE_STRING(present_effect, "bilinear", "UI/Presenter",
                       "Guest output effect: bilinear, cas, fsr")
     .allowed({"bilinear", "cas", "fsr"})
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 #endif
 
 REXCVAR_DEFINE_DOUBLE(present_cas_additional_sharpness,
@@ -93,20 +93,20 @@ REXCVAR_DEFINE_DOUBLE(present_cas_additional_sharpness,
                       "UI/Presenter", "Additional CAS sharpness in [0, 1]")
     .range(rex::ui::Presenter::GuestOutputPaintConfig::kCasAdditionalSharpnessMin,
            rex::ui::Presenter::GuestOutputPaintConfig::kCasAdditionalSharpnessMax)
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_INT32(present_fsr_max_upsampling_passes,
                      rex::ui::Presenter::GuestOutputPaintConfig::kFsrMaxUpscalingPassesMax,
                      "UI/Presenter", "Maximum chained FSR EASU passes")
     .range(1, int32_t(rex::ui::Presenter::GuestOutputPaintConfig::kFsrMaxUpscalingPassesMax))
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_DOUBLE(present_fsr_sharpness_reduction,
                       rex::ui::Presenter::GuestOutputPaintConfig::kFsrSharpnessReductionDefault,
                       "UI/Presenter", "FSR RCAS sharpness reduction in stops")
     .range(rex::ui::Presenter::GuestOutputPaintConfig::kFsrSharpnessReductionMin,
            rex::ui::Presenter::GuestOutputPaintConfig::kFsrSharpnessReductionMax)
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 #if defined(REX_HAS_FIDELITYFX_SDK)
 REXCVAR_DEFINE_STRING(
@@ -118,7 +118,7 @@ REXCVAR_DEFINE_STRING(
 
 REXCVAR_DEFINE_BOOL(present_dither, false, "UI/Presenter",
                     "Enable output dithering in the final present pass")
-    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 REXCVAR_DEFINE_BOOL(present_allow_overscan_cutoff, false, "UI/Presenter",
                     "Allow overscan cutoff based on safe area settings")
@@ -740,6 +740,10 @@ bool Presenter::RefreshGuestOutput(
   return is_active;
 }
 
+void Presenter::ReloadGuestOutputPaintConfigFromUIThread() {
+  SetGuestOutputPaintConfigFromUIThread(BuildGuestOutputPaintConfigFromCVar());
+}
+
 void Presenter::SetGuestOutputPaintConfigFromUIThread(const GuestOutputPaintConfig& new_config) {
   // For simplicity, this may be called externally repeatedly.
   // Lock the mutex only when something has been modified, and also don't
@@ -750,27 +754,35 @@ void Presenter::SetGuestOutputPaintConfigFromUIThread(const GuestOutputPaintConf
     modified = true;
     request_repaint = true;
   }
+  // Without the FidelityFX SDK there are no temporal effects, but CAS and FSR 1 are still built in:
+  // their sharpness and passes are compared either way, so a change made in the settings menu shows.
+  const GuestOutputPaintConfig::Effect effect = new_config.GetEffect();
+  bool fsr = effect == GuestOutputPaintConfig::Effect::kFsr;
 #if defined(REX_HAS_FIDELITYFX_SDK)
+  fsr = fsr || effect == GuestOutputPaintConfig::Effect::kFsr2 ||
+        effect == GuestOutputPaintConfig::Effect::kFsr3;
+#endif
   if (guest_output_paint_config_.GetFsrSharpnessReduction() !=
       new_config.GetFsrSharpnessReduction()) {
     modified = true;
-    if (new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr ||
-        new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr2 ||
-        new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr3) {
+    if (fsr) {
+      request_repaint = true;
+    }
+  }
+  if (guest_output_paint_config_.GetFsrMaxUpsamplingPasses() !=
+      new_config.GetFsrMaxUpsamplingPasses()) {
+    modified = true;
+    if (fsr) {
       request_repaint = true;
     }
   }
   if (guest_output_paint_config_.GetCasAdditionalSharpness() !=
       new_config.GetCasAdditionalSharpness()) {
     modified = true;
-    if (new_config.GetEffect() == GuestOutputPaintConfig::Effect::kCas ||
-        new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr ||
-        new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr2 ||
-        new_config.GetEffect() == GuestOutputPaintConfig::Effect::kFsr3) {
+    if (fsr || effect == GuestOutputPaintConfig::Effect::kCas) {
       request_repaint = true;
     }
   }
-#endif
   if (guest_output_paint_config_.GetDither() != new_config.GetDither()) {
     modified = true;
     request_repaint = true;

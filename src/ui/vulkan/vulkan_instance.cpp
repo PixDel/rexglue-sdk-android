@@ -32,10 +32,15 @@ REXCVAR_DEFINE_BOOL(vulkan_renderdoc_layer, false, "UI/Vulkan",
 
 #if REX_HAS_ADRENOTOOLS
 #include <dlfcn.h>
+#include <link.h>
 #include <stdlib.h>
+
+#include <fstream>
 
 #include <filesystem>
 
+#include <SDL3/SDL_locale.h>
+#include <SDL3/SDL_messagebox.h>
 #include <SDL3/SDL_system.h>
 #include <adrenotools/driver.h>
 
@@ -50,9 +55,11 @@ REXCVAR_DEFINE_STRING(vulkan_driver_debug, "", "UI/Vulkan",
                       "render without tiling); empty = the driver's defaults")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 // The player's choice (a settings menu entry) among the drivers the app offers: the one that
-// comes with it (vulkan_driver_bundled), one the player imported (vulkan_driver_custom), or the
+// comes with it (vulkan_driver_bundled), one the player installed (vulkan_driver_custom), or the
 // system's. The app passes the two paths at start; vulkan_driver, if set, overrides all three.
-REXCVAR_DEFINE_STRING(vulkan_driver_choice, "bundled", "UI/Vulkan",
+// An app that brings no driver of its own passes only vulkan_driver_custom: "bundled" then means
+// the installed one.
+REXCVAR_DEFINE_STRING(vulkan_driver_choice, "custom", "UI/Vulkan",
                       "Android: which Vulkan driver to use when vulkan_driver is empty: bundled "
                       "(the app's), custom (imported by the player) or system")
     .allowed({"bundled", "custom", "system"})
@@ -65,20 +72,111 @@ REXCVAR_DEFINE_STRING(vulkan_driver_custom, "", "UI/Vulkan",
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
 
 namespace {
-// The driver to load: vulkan_driver, else the one vulkan_driver_choice picks (an imported driver
-// that is missing falls back to the bundled one). Empty = the system driver.
+// The driver to load: vulkan_driver, else the one vulkan_driver_choice picks (an installed driver
+// that is missing falls back to the bundled one, and "bundled" without one to the installed one).
+// Empty = the system driver.
 std::string ChosenAndroidVulkanDriver() {
   std::string source = REXCVAR_GET(vulkan_driver);
   if (!source.empty()) return source;
   const std::string choice = REXCVAR_GET(vulkan_driver_choice);
   if (choice == "system") return {};
+  std::error_code ec;
+  const std::string custom = REXCVAR_GET(vulkan_driver_custom);
+  const bool have_custom = !custom.empty() && std::filesystem::is_regular_file(custom, ec);
+  const std::string bundled = REXCVAR_GET(vulkan_driver_bundled);
   if (choice == "custom") {
-    source = REXCVAR_GET(vulkan_driver_custom);
-    std::error_code ec;
-    if (!source.empty() && std::filesystem::is_regular_file(source, ec)) return source;
-    REXLOG_WARN("vulkan_driver_choice: no imported driver; using the bundled one");
+    if (have_custom) return custom;
+    REXLOG_WARN("vulkan_driver_choice: no installed driver; using the bundled one");
   }
-  return REXCVAR_GET(vulkan_driver_bundled);
+  if (bundled.empty() && have_custom) return custom;
+  return bundled;
+}
+
+// The driver this start asked for (its copy in gpu_driver) and the name the player knows it by.
+std::filesystem::path android_driver_wanted;
+std::string android_driver_shown;
+
+// The name the app gave the driver (driver.txt next to it, e.g. "Turnip T30"), else its file's.
+std::string AndroidDriverName(const std::filesystem::path& source) {
+  std::ifstream in(source.parent_path() / "driver.txt");
+  std::string name;
+  if (in && std::getline(in, name)) {
+    while (!name.empty() && (name.back() == '\r' || name.back() == ' ')) name.pop_back();
+    if (!name.empty()) return name;
+  }
+  return source.filename().string();
+}
+
+// A chosen driver that didn't load leaves the game on the system's, which draws it wrong: the
+// player is told so (once per start, in their language), and load_failed.txt next to the driver
+// tells the app, which shows it at the driver; a start where it loads removes the note again.
+void ReportAndroidDriver(bool loaded, const std::string& why) {
+  namespace fs = std::filesystem;
+  const fs::path source = REXCVAR_GET(vulkan_driver).empty() ? fs::path(ChosenAndroidVulkanDriver())
+                                                             : fs::path();
+  const fs::path note = source.empty() ? fs::path() : source.parent_path() / "load_failed.txt";
+  std::error_code ec;
+  if (loaded) {
+    if (!note.empty()) fs::remove(note, ec);
+    return;
+  }
+  static bool told = false;
+  if (told) return;
+  told = true;
+  const std::string name = android_driver_shown.empty() ? source.filename().string()
+                                                        : android_driver_shown;
+  REXLOG_ERROR("vulkan_driver: {} did not load ({}); the game runs on the system driver", name, why);
+  if (!note.empty()) {
+    std::ofstream out(note, std::ios::trunc);
+    out << name << "\n" << why << "\n";
+  }
+  // The game's language (as its menus: user_language 3 = German, set from `language` at start),
+  // else the device's.
+  const std::string user_language = rex::cvar::GetFlagByName("user_language");
+  const std::string language = rex::cvar::GetFlagByName("language");
+  bool german = user_language == "3" || language == "german";
+  if (user_language.empty() && (language.empty() || language == "auto")) {
+    int count = 0;
+    if (SDL_Locale** locales = SDL_GetPreferredLocales(&count)) {
+      german = count > 0 && locales[0] && locales[0]->language &&
+               std::string(locales[0]->language) == "de";
+      SDL_free(locales);
+    }
+  }
+  const std::string text =
+      german ? "Der Grafiktreiber \u201E" + name +
+                   "\u201C l\u00E4dt auf diesem Ger\u00E4t nicht. Das Spiel l\u00E4uft jetzt mit "
+                   "dem Treiber des Systems, der es fehlerhaft zeichnen kann.\n\nW\u00E4hle in Core "
+                   "of Light unter Launcher-Einstellungen \u2192 Grafiktreiber einen anderen."
+             : "The graphics driver \u201C" + name +
+                   "\u201D doesn't load on this device. The game now runs on the system's driver, "
+                   "which can draw it wrong.\n\nChoose another one in Core of Light: Launcher "
+                   "settings \u2192 Graphics driver.";
+  SDL_ShowSimpleMessageBox(SDL_MESSAGEBOX_WARNING,
+                           german ? "Grafiktreiber l\u00E4dt nicht" : "Graphics driver doesn't load",
+                           text.c_str(), nullptr);
+}
+
+// Whether the driver's .so is among the loaded libraries: when adrenotools' hook can't load it,
+// Android's Vulkan loader quietly takes the system driver instead.
+bool AndroidDriverIsLoaded(const std::filesystem::path& so) {
+  struct Search {
+    std::string path;
+    bool found = false;
+  } search{"/" + so.parent_path().filename().string() + "/" + so.filename().string()};
+  dl_iterate_phdr(
+      [](dl_phdr_info* info, size_t, void* data) {
+        // By its folder and name: the hook loads it as /data/data/<app>/..., the copy was made
+        // through /data/user/0/<app>/... (the same folder).
+        auto* s = static_cast<Search*>(data);
+        const std::string_view name = info->dlpi_name ? info->dlpi_name : "";
+        if (name.size() >= s->path.size() &&
+            name.compare(name.size() - s->path.size(), s->path.size(), s->path) == 0)
+          s->found = true;
+        return s->found ? 1 : 0;
+      },
+      &search);
+  return search.found;
 }
 
 // Loads the chosen driver through libadrenotools. The .so is copied to the app's internal storage
@@ -91,9 +189,11 @@ bool LoadCustomAndroidVulkanDriver(rex::platform::DynamicLibrary& loader) {
     REXLOG_INFO("vulkan_driver: using the system driver");
     return false;
   }
+  android_driver_shown = AndroidDriverName(source);
   const char* internal = SDL_GetAndroidInternalStoragePath();
   if (!internal) {
     REXLOG_ERROR("vulkan_driver: no internal storage path; using the system driver");
+    ReportAndroidDriver(false, "no internal storage");
     return false;
   }
   std::error_code ec;
@@ -103,6 +203,7 @@ bool LoadCustomAndroidVulkanDriver(rex::platform::DynamicLibrary& loader) {
   fs::copy_file(source, dir / name, fs::copy_options::overwrite_existing, ec);
   if (ec) {
     REXLOG_ERROR("vulkan_driver: cannot copy {}: {}; using the system driver", source, ec.message());
+    ReportAndroidDriver(false, "cannot copy it: " + ec.message());
     return false;
   }
   if (const std::string debug = REXCVAR_GET(vulkan_driver_debug); !debug.empty()) {
@@ -117,8 +218,10 @@ bool LoadCustomAndroidVulkanDriver(rex::platform::DynamicLibrary& loader) {
   if (!handle) {
     REXLOG_ERROR("vulkan_driver: libadrenotools could not load {}; using the system driver",
                  name.string());
+    ReportAndroidDriver(false, "libadrenotools could not open it");
     return false;
   }
+  android_driver_wanted = dir / name;
   loader.Adopt(handle);
   REXLOG_INFO("vulkan_driver: loaded {} through libadrenotools", name.string());
   return true;
@@ -636,6 +739,16 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
       }
     }
   }
+
+#if REX_HAS_ADRENOTOOLS
+  // The instance made Android's loader open the driver: the chosen one, or the system's if it
+  // couldn't (adrenotools' hook only logs why, e.g. a function this Android doesn't have).
+  if (!android_driver_wanted.empty()) {
+    const bool loaded = AndroidDriverIsLoaded(android_driver_wanted);
+    if (loaded) REXLOG_INFO("vulkan_driver: {} is in use", android_driver_shown);
+    ReportAndroidDriver(loaded, "Android's Vulkan loader took the system driver instead");
+  }
+#endif
 
   return vulkan_instance;
 }

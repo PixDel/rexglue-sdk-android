@@ -219,6 +219,26 @@ std::filesystem::path NextSequentialLogPath(const std::filesystem::path& logs_di
     }
   }
 
+  // Only the newest sessions' logs stay (with their rotated parts, "<app>_053.4.log"): every start added one and none
+  // went away, hundreds of MB on a handheld's card after a few weeks.
+  constexpr int kKeptSessions = 10;
+  std::vector<std::filesystem::path> old_logs;  // removed after the walk, not during it
+  for (const auto& entry : std::filesystem::directory_iterator(logs_dir, ec)) {
+    if (!entry.is_regular_file() || entry.path().extension() != ".log") continue;
+    auto stem = entry.path().stem().string();
+    if (!stem.starts_with(prefix)) continue;
+    std::string_view rest(stem);
+    rest.remove_prefix(prefix.size());
+    int num = 0;
+    auto [ptr, parse_ec] = std::from_chars(rest.data(), rest.data() + rest.size(), num);
+    if (parse_ec != std::errc() || (ptr != rest.data() + rest.size() && *ptr != '.')) continue;
+    if (num <= max_seq + 1 - kKeptSessions) old_logs.push_back(entry.path());
+  }
+  for (const auto& path : old_logs) {
+    std::error_code remove_ec;
+    std::filesystem::remove(path, remove_ec);
+  }
+
   return logs_dir / fmt::format("{}_{:03d}.log", app_name, max_seq + 1);
 }
 

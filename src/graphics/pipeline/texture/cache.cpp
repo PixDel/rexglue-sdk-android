@@ -12,6 +12,8 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdint>
+#include <mutex>
+#include <unordered_set>
 #include <utility>
 
 #include <rex/assert.h>
@@ -1072,6 +1074,21 @@ bool TextureCache::LoadTextureData(Texture& texture) {
   return CommitPreparedTextureLoad(pending_load);
 }
 
+namespace {
+// Whether this fetch constant is one not warned about yet (at most 256 remembered, then no more warnings).
+bool WarnOnce(const xenos::xe_gpu_texture_fetch_t& fetch) {
+  static std::mutex mutex;
+  static std::unordered_set<uint64_t> seen;
+  uint64_t key = 1469598103934665603ull;
+  for (uint32_t d : {fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, fetch.dword_4, fetch.dword_5}) {
+    key = (key ^ d) * 1099511628211ull;
+  }
+  std::lock_guard lock(mutex);
+  if (seen.size() >= 256) return false;
+  return seen.insert(key).second;
+}
+}  // namespace
+
 void TextureCache::BindingInfoFromFetchConstant(const xenos::xe_gpu_texture_fetch_t& fetch,
                                                 TextureKey& key_out, uint8_t* swizzled_signs_out) {
   // Reset the key and the signedness.
@@ -1087,12 +1104,16 @@ void TextureCache::BindingInfoFromFetchConstant(const xenos::xe_gpu_texture_fetc
       if (REXCVAR_GET(gpu_allow_invalid_fetch_constants)) {
         break;
       }
-      REXGPU_WARN(
-          "Texture fetch constant ({:08X} {:08X} {:08X} {:08X} {:08X} {:08X}) "
-          "has \"invalid\" type! This is incorrect behavior, but you can try "
-          "bypassing this by launching Xenia with "
-          "--gpu_allow_invalid_fetch_constants=true.",
-          fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, fetch.dword_4, fetch.dword_5);
+      // Once per constant: a game that binds one every frame (Giants, twice) wrote it 60 times a second, hundreds of
+      // MB of log on a handheld's card.
+      if (WarnOnce(fetch)) {
+        REXGPU_WARN(
+            "Texture fetch constant ({:08X} {:08X} {:08X} {:08X} {:08X} {:08X}) "
+            "has \"invalid\" type! This is incorrect behavior, but you can try "
+            "bypassing this by launching Xenia with "
+            "--gpu_allow_invalid_fetch_constants=true (each such constant logged once).",
+            fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, fetch.dword_4, fetch.dword_5);
+      }
       return;
     default:
       REXGPU_WARN(

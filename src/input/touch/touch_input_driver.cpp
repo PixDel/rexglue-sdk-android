@@ -319,22 +319,6 @@ void StickAxes(const Stick& stick, const Circle& c, int16_t& out_x, int16_t& out
   out_y = int16_t(std::clamp(-dy / len * m * 32767.0f, -32767.0f, 32767.0f));  // up is positive
 }
 
-// Whether a touch at this window pixel lands on an open ImGui window that takes input (a menu):
-// then the free stick area leaves it to the menu. The buttons still work there.
-bool OverMenuWindow(const State& s, float x, float y) {
-  ImGuiContext* g = ImGui::GetCurrentContext();
-  if (!g || s.width <= 0 || s.height <= 0) return false;
-  const ImVec2 p(x * g->IO.DisplaySize.x / s.width, y * g->IO.DisplaySize.y / s.height);
-  for (ImGuiWindow* w : g->Windows) {
-    if (!w->WasActive || w->Hidden || (w->Flags & ImGuiWindowFlags_ChildWindow) ||
-        (w->Flags & ImGuiWindowFlags_NoMouseInputs)) {
-      continue;
-    }
-    if (w->Rect().Contains(p)) return true;
-  }
-  return false;
-}
-
 // Whether the eye button is there at all.
 bool EyeVisible() {
   const std::string mode = REXCVAR_GET(touch_controls);
@@ -722,10 +706,10 @@ void TouchInputDriver::OnTouchEvent(rex::ui::TouchEvent& e) {
       }
     }
     // The sticks sit where they are (the player's arrangement); a thumb that lands a little beside the ring counts.
+    // Like the buttons they work over a note's window; an open menu hides them all (ControlsVisible).
     for (const int c : {int(kStick), int(kRightStick)}) {
       Stick& stick = c == kStick ? s.left : s.right;
-      if (control != kNone || stick.active || !ControlOffered(s, c) || !s.layout[c].Hit(x, y, 1.45f) ||
-          OverMenuWindow(s, x, y)) {
+      if (control != kNone || stick.active || !ControlOffered(s, c) || !s.layout[c].Hit(x, y, 1.45f)) {
         continue;
       }
       control = c;

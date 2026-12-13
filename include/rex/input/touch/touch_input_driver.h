@@ -81,6 +81,7 @@ void PressButtons(const std::string& chord);
 // place can be dragged where the thumb wants it; "Done" keeps the arrangement in touch_layout and
 // hands it to `save` (the settings file), "Default" puts every control back. The game gets no
 // input meanwhile.
-void StartLayoutEdit(std::function<void(const std::string& layout)> save);
+// `german`: the menu's language, for the hints the Android view draws (else the device's language decides).
+void StartLayoutEdit(std::function<void(const std::string& layout)> save, bool german = false);
 
 }  // namespace rex::input::touch

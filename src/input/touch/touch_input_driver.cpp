@@ -11,7 +11,9 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <cstdio>
 #include <cstdlib>
+#include <functional>
 #include <mutex>
 
 #include <SDL3/SDL_events.h>
@@ -42,6 +44,9 @@ REXCVAR_DEFINE_STRING(touch_settings_chord, "back+rb", "Input",
                       "Buttons the touch settings button presses together");
 REXCVAR_DEFINE_STRING(touch_portal_chord, "guide", "Input",
                       "Buttons the touch portal button presses together");
+REXCVAR_DEFINE_STRING(touch_layout, "", "Input",
+                      "Where the on-screen controls sit, as arranged in the settings menu ('a:0.85,0.8;stick:0.15,0.75', "
+                      "fractions of the screen); empty = the default places");
 
 namespace rex::input::touch {
 
@@ -88,6 +93,52 @@ struct Circle {
 
 constexpr int kMaxPointers = 10;
 
+// The names touch_layout uses, in Control order; the stick's resting place after them.
+constexpr int kStickHome = kControlCount;  // index into the layout arrays below
+const std::array<const char*, kControlCount + 1> kLayoutNames = {
+    "a", "b", "x", "y", "lb", "rb", "lt", "rt", "back", "start", "menu", "portal", "eye", "stick"};
+constexpr float kUnset = -1.0f;
+using LayoutPlaces = std::array<std::array<float, 2>, kControlCount + 1>;  // fractions of the screen, kUnset: default
+
+LayoutPlaces NoPlaces() {
+  LayoutPlaces p;
+  for (auto& xy : p) xy = {kUnset, kUnset};
+  return p;
+}
+
+LayoutPlaces ParseLayout(const std::string& text) {
+  LayoutPlaces p = NoPlaces();
+  size_t start = 0;
+  while (start < text.size()) {
+    size_t end = text.find(';', start);
+    if (end == std::string::npos) end = text.size();
+    const std::string item = text.substr(start, end - start);
+    const size_t colon = item.find(':'), comma = item.find(',');
+    if (colon != std::string::npos && comma != std::string::npos && comma > colon) {
+      const std::string name = item.substr(0, colon);
+      for (size_t i = 0; i < kLayoutNames.size(); ++i) {
+        if (name != kLayoutNames[i]) continue;
+        const float x = std::strtof(item.c_str() + colon + 1, nullptr);
+        const float y = std::strtof(item.c_str() + comma + 1, nullptr);
+        if (x >= 0.0f && x <= 1.0f && y >= 0.0f && y <= 1.0f) p[i] = {x, y};
+      }
+    }
+    start = end + 1;
+  }
+  return p;
+}
+
+std::string FormatLayout(const LayoutPlaces& p) {
+  std::string out;
+  char buf[64];
+  for (size_t i = 0; i < p.size(); ++i) {
+    if (p[i][0] == kUnset) continue;
+    std::snprintf(buf, sizeof(buf), "%s%s:%.4f,%.4f", out.empty() ? "" : ";", kLayoutNames[i], p[i][0], p[i][1]);
+    out += buf;
+  }
+  return out;
+}
+
 // Everything the UI thread (touches, drawing) and the guest thread (GetDeviceState) share.
 struct State {
   std::mutex mutex;
@@ -98,7 +149,19 @@ struct State {
   // The floating stick: where the thumb went down and where it is now.
   float stick_base_x = 0, stick_base_y = 0, stick_x = 0, stick_y = 0, stick_radius = 1;
   bool stick_active = false;
+  float stick_home_x = 0, stick_home_y = 0;  // where the stick rests (drawn) while no thumb is on it
   bool hidden_by_user = false;
+  // Arranging the controls (StartLayoutEdit): the places so far, what each finger drags (a layout
+  // index, -1 none) and how far from the control's centre it took hold.
+  bool editing = false;
+  LayoutPlaces edit_places{};
+  std::array<int, kMaxPointers> edit_drag{};
+  std::array<std::array<float, 2>, kMaxPointers> edit_grab{};
+  std::function<void(const std::string&)> edit_save;
+  Circle done_button, default_button;  // pills: half their height is r, their width 5 r
+  // touch_layout as last read, and the places it says.
+  std::string layout_text;
+  LayoutPlaces layout_places = NoPlaces();
   // touch_controls = auto with a controller connected: a touch shows the menu and portal buttons
   // until this time (to reach the menu when the controller is gone, e.g. its battery).
   Clock::time_point revealed_until{};
@@ -110,6 +173,7 @@ struct State {
   State() {
     pointer_ids.fill(rex::ui::TouchEvent::kPointerIDNone);
     pointer_controls.fill(kNone);
+    edit_drag.fill(-1);
   }
 };
 
@@ -164,6 +228,7 @@ bool Revealed(const State& s) { return Clock::now() < s.revealed_until; }
 
 // Whether the controls take touches and are drawn (the eye button aside).
 bool ControlsVisible(const State& s) {
+  if (s.editing) return true;
   const std::string mode = REXCVAR_GET(touch_controls);
   if (mode == "off" || s.hidden_by_user || MenuOpen()) return false;
   return mode == "on" || mode == "menu" || !PadInHand() || Revealed(s);
@@ -229,6 +294,35 @@ void UpdateLayout(State& s, float w, float h) {
   l[kStart] = {w * 0.5f + 2.4f * u, ty, tr};
   l[kEye] = {0.7f * u, 0.7f * u, 0.38f * u};
   s.stick_radius = 1.3f * u;
+  s.stick_home_x = 2.0f * s.stick_radius;
+  s.stick_home_y = h - 2.0f * s.stick_radius;
+  // The player's own places (touch_layout, or the ones being arranged), kept on the screen.
+  const std::string text = REXCVAR_GET(touch_layout);
+  if (text != s.layout_text) {
+    s.layout_text = text;
+    s.layout_places = ParseLayout(text);
+  }
+  const LayoutPlaces& places = s.editing ? s.edit_places : s.layout_places;
+  for (int i = 0; i <= kStickHome; ++i) {
+    if (places[i][0] == kUnset) continue;
+    const float r = i == kStickHome ? s.stick_radius : l[i].r;
+    const float px = std::clamp(places[i][0] * w, r, std::max(r, w - r));
+    const float py = std::clamp(places[i][1] * h, r, std::max(r, h - r));
+    if (i == kStickHome) {
+      s.stick_home_x = px;
+      s.stick_home_y = py;
+    } else {
+      l[i].x = px;
+      l[i].y = py;
+    }
+  }
+  // While arranging: "Done" and "Default" in the middle.
+  s.done_button = {w * 0.5f - 1.6f * u, h * 0.5f, 0.42f * u};
+  s.default_button = {w * 0.5f + 1.6f * u, h * 0.5f, 0.42f * u};
+}
+
+bool PillHit(const Circle& c, float x, float y) {
+  return std::fabs(x - c.x) <= c.r * 2.6f && std::fabs(y - c.y) <= c.r * 1.3f;
 }
 
 void Pulse(State& s, const std::string& chord) {
@@ -295,6 +389,22 @@ void PressButtons(const std::string& chord) {
   State& s = Shared();
   std::lock_guard lock(s.mutex);
   Pulse(s, chord);
+}
+
+void StartLayoutEdit(std::function<void(const std::string& layout)> save) {
+  if (!TouchControlsSupported()) return;
+  State& s = Shared();
+  std::lock_guard lock(s.mutex);
+  s.edit_places = ParseLayout(REXCVAR_GET(touch_layout));
+  s.edit_save = std::move(save);
+  s.edit_drag.fill(-1);
+  s.pointer_ids.fill(rex::ui::TouchEvent::kPointerIDNone);
+  s.pointer_controls.fill(kNone);
+  s.stick_active = false;
+  s.hidden_by_user = false;
+  s.editing = true;
+  if (s.width > 0) UpdateLayout(s, s.width, s.height);
+  REXLOG_INFO("Touch: arranging the controls");
 }
 
 TouchInputDriver::TouchInputDriver(rex::ui::Window* window, size_t window_z_order)
@@ -369,7 +479,7 @@ X_RESULT TouchInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state)
   int16_t lx = 0, ly = 0;
   {
     std::lock_guard lock(s.mutex);
-    for (int c = 0; c < kControlCount; ++c) {
+    for (int c = 0; c < kControlCount && !s.editing; ++c) {
       if (!ControlHeld(s, c)) continue;
       buttons |= kControls[c].button;
       if (c == kLT) lt = 0xFF;
@@ -380,16 +490,20 @@ X_RESULT TouchInputDriver::GetDeviceState(DeviceId id, X_INPUT_STATE* out_state)
       lt = std::max(lt, s.pulse_lt);
       rt = std::max(rt, s.pulse_rt);
     }
-    if (s.stick_active && s.stick_radius > 0) {
-      float dx = (s.stick_x - s.stick_base_x) / s.stick_radius;
-      float dy = (s.stick_y - s.stick_base_y) / s.stick_radius;
+    if (s.stick_active && s.stick_radius > 0 && !s.editing) {
+      const float dx = (s.stick_x - s.stick_base_x) / s.stick_radius;
+      const float dy = (s.stick_y - s.stick_base_y) / s.stick_radius;
       const float len = std::sqrt(dx * dx + dy * dy);
-      if (len > 1.0f) {
-        dx /= len;
-        dy /= len;
+      // The games ignore about the first quarter of a stick (the controller's dead zone), and a thumb on glass
+      // rarely reaches the ring's edge: a touch past a small dead zone starts just beyond the game's, and 70 % of
+      // the radius is full speed. Before, the first quarter did nothing and full speed was past the ring.
+      constexpr float kDead = 0.08f, kFull = 0.7f, kGameDead = 0.27f;
+      if (len > kDead) {
+        const float t = std::min(1.0f, (len - kDead) / (kFull - kDead));
+        const float m = kGameDead + (1.0f - kGameDead) * t;
+        lx = int16_t(std::clamp(dx / len * m * 32767.0f, -32767.0f, 32767.0f));
+        ly = int16_t(std::clamp(-dy / len * m * 32767.0f, -32767.0f, 32767.0f));  // up is positive
       }
-      lx = int16_t(std::clamp(dx * 32767.0f, -32767.0f, 32767.0f));
-      ly = int16_t(std::clamp(-dy * 32767.0f, -32767.0f, 32767.0f));  // up is positive
     }
   }
   if (buttons != last_logged_buttons_) {
@@ -437,6 +551,63 @@ void TouchInputDriver::OnTouchEvent(rex::ui::TouchEvent& e) {
   const uint32_t id = e.pointer_id();
   using Action = rex::ui::TouchEvent::Action;
 
+  if (s.editing) {
+    e.set_handled(true);  // the game and the menus get nothing meanwhile
+    if (e.action() == Action::kDown) {
+      if (PillHit(s.done_button, x, y)) {
+        s.editing = false;
+        const std::string layout = FormatLayout(s.edit_places);
+        rex::cvar::SetFlagByName("touch_layout", layout);
+        REXLOG_INFO("Touch: controls arranged: '{}'", layout);
+        if (s.edit_save) s.edit_save(layout);
+        s.edit_save = nullptr;
+        s.edit_drag.fill(-1);
+        s.pointer_ids.fill(rex::ui::TouchEvent::kPointerIDNone);
+        s.pointer_controls.fill(kNone);
+        return;
+      }
+      if (PillHit(s.default_button, x, y)) {
+        s.edit_places = NoPlaces();
+        UpdateLayout(s, s.width, s.height);
+        return;
+      }
+      // The control under the finger (the nearest, for overlapping ones), or the stick.
+      int hit = -1;
+      float best = 0;
+      for (int i = 0; i <= kStickHome; ++i) {
+        const float cx = i == kStickHome ? s.stick_home_x : s.layout[i].x;
+        const float cy = i == kStickHome ? s.stick_home_y : s.layout[i].y;
+        const float r = i == kStickHome ? s.stick_radius : s.layout[i].r * 1.25f;
+        const float d = (x - cx) * (x - cx) + (y - cy) * (y - cy);
+        if (d <= r * r && (hit < 0 || d < best)) {
+          hit = i;
+          best = d;
+        }
+      }
+      const int slot = FindPointer(s, rex::ui::TouchEvent::kPointerIDNone);
+      if (hit < 0 || slot < 0) return;
+      s.pointer_ids[slot] = id;
+      s.pointer_controls[slot] = kNone;
+      s.edit_drag[slot] = hit;
+      const float cx = hit == kStickHome ? s.stick_home_x : s.layout[hit].x;
+      const float cy = hit == kStickHome ? s.stick_home_y : s.layout[hit].y;
+      s.edit_grab[slot] = {x - cx, y - cy};
+      return;
+    }
+    const int slot = FindPointer(s, id);
+    if (slot < 0) return;
+    if (e.action() == Action::kMove && s.edit_drag[slot] >= 0) {
+      const int i = s.edit_drag[slot];
+      s.edit_places[i] = {std::clamp((x - s.edit_grab[slot][0]) / s.width, 0.0f, 1.0f),
+                          std::clamp((y - s.edit_grab[slot][1]) / s.height, 0.0f, 1.0f)};
+      UpdateLayout(s, s.width, s.height);
+    } else if (e.action() != Action::kMove) {
+      s.pointer_ids[slot] = rex::ui::TouchEvent::kPointerIDNone;
+      s.edit_drag[slot] = -1;
+    }
+    return;
+  }
+
   if (e.action() == Action::kDown) {
     REXLOG_DEBUG("Touch: down at {:.0f},{:.0f} (picture {:.0f}x{:.0f})", x, y, s.width, s.height);
     if (EyeVisible() && s.layout[kEye].Hit(x, y, 1.5f)) {
@@ -483,6 +654,13 @@ void TouchInputDriver::OnTouchEvent(rex::ui::TouchEvent& e) {
     if (control == kStick) {
       s.stick_x = x;
       s.stick_y = y;
+      // Past the ring the ring comes along: turning back answers at once, not only after the thumb is back inside.
+      const float dx = x - s.stick_base_x, dy = y - s.stick_base_y;
+      const float len = std::sqrt(dx * dx + dy * dy);
+      if (len > s.stick_radius && len > 0) {
+        s.stick_base_x = x - dx / len * s.stick_radius;
+        s.stick_base_y = y - dy / len * s.stick_radius;
+      }
     }
   } else {  // up or cancel
     if (control == kStick) s.stick_active = false;
@@ -558,8 +736,8 @@ void TouchControlsDialog::OnDraw(ImGuiIO& io) {
   const float sr = s.stick_radius;
   float bx = s.stick_base_x, by = s.stick_base_y, kx = s.stick_x, ky = s.stick_y;
   if (!s.stick_active) {
-    bx = kx = 2.6f * sr / 1.3f;
-    by = ky = s.height - 2.6f * sr / 1.3f;
+    bx = kx = s.stick_home_x;
+    by = ky = s.stick_home_y;
   } else {
     float dx = kx - bx, dy = ky - by;
     const float len = std::sqrt(dx * dx + dy * dy);
@@ -590,14 +768,15 @@ extern "C" JNIEXPORT void JNICALL Java_de_pixdel_ssarecomp_TouchOverlayView_nati
   UpdateLayout(s, float(width), float(height));
 }
 
-// out: [0] flags (1 eye visible, 2 controls visible, 4 hidden by user, 8 stick active),
-// [1] held control bits, [2] opacity, [3..6] stick base x, y, knob x, y, [7] stick radius,
-// then x, y, r for each control (kControlCount of them).
+// out: [0] flags (1 eye visible, 2 controls visible, 4 hidden by user, 8 stick active, 16 menu buttons only,
+// 32 arranging), [1] held control bits, [2] opacity, [3..6] stick base x, y, knob x, y, [7] stick radius,
+// then x, y, r for each control (kControlCount of them), then the stick's resting x, y, and while arranging
+// the "Done" and "Default" pills' x, y, r.
 extern "C" JNIEXPORT jint JNICALL Java_de_pixdel_ssarecomp_TouchOverlayView_nativeGetState(
     JNIEnv* env, jclass, jfloatArray out) {
   using namespace rex::input::touch;
   State& s = Shared();
-  float buf[8 + 3 * kControlCount] = {};
+  float buf[8 + 3 * kControlCount + 2 + 6] = {};
   {
     std::lock_guard lock(s.mutex);
     // Again each poll: touch_controls_scale changes in the settings menu apply at once.
@@ -607,7 +786,8 @@ extern "C" JNIEXPORT jint JNICALL Java_de_pixdel_ssarecomp_TouchOverlayView_nati
     if (s.width > 0 && ControlsVisible(s)) flags |= 2;
     if (s.hidden_by_user) flags |= 4;
     if (s.stick_active) flags |= 8;
-    if (MenuButtonsOnly()) flags |= 16;
+    if (MenuButtonsOnly() && !s.editing) flags |= 16;
+    if (s.editing) flags |= 32 | 1 | 2;
     uint32_t held = 0;
     for (int c = 0; c < kControlCount; ++c) {
       if (ControlHeld(s, c)) held |= 1u << c;
@@ -625,6 +805,15 @@ extern "C" JNIEXPORT jint JNICALL Java_de_pixdel_ssarecomp_TouchOverlayView_nati
       buf[9 + 3 * c] = s.layout[c].y;
       buf[10 + 3 * c] = s.layout[c].r;
     }
+    float* tail = buf + 8 + 3 * kControlCount;
+    tail[0] = s.stick_home_x;
+    tail[1] = s.stick_home_y;
+    tail[2] = s.done_button.x;
+    tail[3] = s.done_button.y;
+    tail[4] = s.done_button.r;
+    tail[5] = s.default_button.x;
+    tail[6] = s.default_button.y;
+    tail[7] = s.default_button.r;
   }
   const jsize n = std::min<jsize>(env->GetArrayLength(out), jsize(sizeof(buf) / sizeof(buf[0])));
   env->SetFloatArrayRegion(out, 0, n, buf);
@@ -637,6 +826,15 @@ extern "C" JNIEXPORT void JNICALL Java_de_pixdel_ssarecomp_SSAActivity_nativeBac
   using namespace rex::input::touch;
   State& s = Shared();
   std::lock_guard lock(s.mutex);
+  if (s.editing) {  // leaves arranging, the places as they were
+    s.editing = false;
+    s.edit_save = nullptr;
+    s.edit_drag.fill(-1);
+    s.pointer_ids.fill(rex::ui::TouchEvent::kPointerIDNone);
+    s.pointer_controls.fill(kNone);
+    if (s.width > 0) UpdateLayout(s, s.width, s.height);
+    return;
+  }
   Pulse(s, MenuOpen() ? std::string("b") : REXCVAR_GET(touch_settings_chord));
 }
 #endif

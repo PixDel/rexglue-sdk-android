@@ -158,6 +158,7 @@ struct State {
   std::array<int, kMaxPointers> edit_drag{};
   std::array<std::array<float, 2>, kMaxPointers> edit_grab{};
   std::function<void(const std::string&)> edit_save;
+  bool edit_german = false;  // the hints in German (flag 64)
   Circle done_button, default_button;  // pills: half their height is r, their width 5 r
   // touch_layout as last read, and the places it says.
   std::string layout_text;
@@ -391,7 +392,7 @@ void PressButtons(const std::string& chord) {
   Pulse(s, chord);
 }
 
-void StartLayoutEdit(std::function<void(const std::string& layout)> save) {
+void StartLayoutEdit(std::function<void(const std::string& layout)> save, bool german) {
   if (!TouchControlsSupported()) return;
   State& s = Shared();
   std::lock_guard lock(s.mutex);
@@ -403,6 +404,7 @@ void StartLayoutEdit(std::function<void(const std::string& layout)> save) {
   s.stick_active = false;
   s.hidden_by_user = false;
   s.editing = true;
+  s.edit_german = german;
   if (s.width > 0) UpdateLayout(s, s.width, s.height);
   REXLOG_INFO("Touch: arranging the controls");
 }
@@ -787,7 +789,7 @@ extern "C" JNIEXPORT jint JNICALL Java_de_pixdel_ssarecomp_TouchOverlayView_nati
     if (s.hidden_by_user) flags |= 4;
     if (s.stick_active) flags |= 8;
     if (MenuButtonsOnly() && !s.editing) flags |= 16;
-    if (s.editing) flags |= 32 | 1 | 2;
+    if (s.editing) flags |= 32 | 1 | 2 | (s.edit_german ? 64 : 0);
     uint32_t held = 0;
     for (int c = 0; c < kControlCount; ++c) {
       if (ControlHeld(s, c)) held |= 1u << c;

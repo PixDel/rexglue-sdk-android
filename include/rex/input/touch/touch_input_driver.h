@@ -54,6 +54,7 @@ class TouchInputDriver final : public InputDriver,
   uint32_t packet_number_ = 0;
   uint16_t last_logged_buttons_ = 0;
   uint64_t last_signature_ = 0;
+  uint32_t last_right_signature_ = 0;  // the right stick's
 };
 
 // Draws the touch controls over the picture (an ImGui dialog that stays open for the whole run).
@@ -77,8 +78,8 @@ void NoteMenuShown();
 // own touch targets (its button hints).
 void PressButtons(const std::string& chord);
 
-// Starts arranging the on-screen controls (a settings row): every button and the stick's resting
-// place can be dragged where the thumb wants it; "Done" keeps the arrangement in touch_layout and
+// Starts arranging the on-screen controls (a settings row): every button and both
+// sticks can be dragged where the thumb wants them, and "Buttons" shows or hides each; "Done" keeps the arrangement in touch_layout and
 // hands it to `save` (the settings file), "Default" puts every control back. The game gets no
 // input meanwhile.
 // `german`: the menu's language, for the hints the Android view draws (else the device's language decides).

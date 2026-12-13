@@ -15,6 +15,7 @@
 #include <chrono>
 #include <string>
 #include <cstdint>
+#include <functional>
 #include <memory>
 #include <mutex>
 
@@ -75,5 +76,11 @@ void NoteMenuShown();
 // Presses these buttons on the touch controller for a moment ("b", "back+rb", ...), for a menu's
 // own touch targets (its button hints).
 void PressButtons(const std::string& chord);
+
+// Starts arranging the on-screen controls (a settings row): every button and the stick's resting
+// place can be dragged where the thumb wants it; "Done" keeps the arrangement in touch_layout and
+// hands it to `save` (the settings file), "Default" puts every control back. The game gets no
+// input meanwhile.
+void StartLayoutEdit(std::function<void(const std::string& layout)> save);
 
 }  // namespace rex::input::touch

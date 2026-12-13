@@ -656,13 +656,8 @@ void TouchInputDriver::OnTouchEvent(rex::ui::TouchEvent& e) {
     if (control == kStick) {
       s.stick_x = x;
       s.stick_y = y;
-      // Past the ring the ring comes along: turning back answers at once, not only after the thumb is back inside.
-      const float dx = x - s.stick_base_x, dy = y - s.stick_base_y;
-      const float len = std::sqrt(dx * dx + dy * dy);
-      if (len > s.stick_radius && len > 0) {
-        s.stick_base_x = x - dx / len * s.stick_radius;
-        s.stick_base_y = y - dy / len * s.stick_radius;
-      }
+      // The centre stays where the thumb went down, however far it goes: past the ring is full speed that way
+      // (GetState), and the knob stops at the ring's edge.
     }
   } else {  // up or cancel
     if (control == kStick) s.stick_active = false;

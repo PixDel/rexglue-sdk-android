@@ -11,7 +11,10 @@
 #include <cctype>
 #include <cmath>
 #include <cstring>
+#include <cstdlib>
+#include <mutex>
 
+#include <SDL3/SDL_events.h>
 #include <SDL3/SDL_gamepad.h>
 #include <imgui.h>
 #include <imgui_internal.h>
@@ -24,7 +27,7 @@
 #include <rex/ui/window.h>
 
 REXCVAR_DEFINE_STRING(touch_controls, "auto", "Input",
-                      "On-screen touch controls: 'auto' (while no game controller is connected), "
+                      "On-screen touch controls: 'auto' (hidden while a game controller is used, back at a touch), "
                       "'on', 'menu' (only the menu and portal buttons) or 'off'")
     .allowed({"auto", "on", "menu", "off"});
 REXCVAR_DEFINE_DOUBLE(touch_controls_opacity, 0.45, "Input",
@@ -129,6 +132,22 @@ bool GamepadConnected() {
   return connected.load(std::memory_order_relaxed);
 }
 
+// "auto": the last input wins. A touch on the game hands it to the on-screen controls (all of them, the stick
+// too), a button or a pushed stick on a controller hands it back. So a device that only claims to be a controller
+// (some tablets report one) and never sends anything can't keep the controls hidden once the screen is touched.
+std::atomic<bool> g_touch_in_hand{false};
+
+bool SDLCALL WatchPadInput(void*, SDL_Event* event) {
+  if (event->type == SDL_EVENT_GAMEPAD_BUTTON_DOWN ||
+      (event->type == SDL_EVENT_GAMEPAD_AXIS_MOTION && std::abs(int(event->gaxis.value)) > 16000)) {
+    g_touch_in_hand.store(false, std::memory_order_relaxed);
+  }
+  return true;
+}
+
+// A controller plays: auto mode leaves only the menu and portal buttons.
+bool PadInHand() { return GamepadConnected() && !g_touch_in_hand.load(std::memory_order_relaxed); }
+
 // When a menu last said it was shown (NoteMenuShown), in steady-clock milliseconds.
 std::atomic<int64_t> g_menu_shown_ms{0};
 
@@ -147,14 +166,14 @@ bool Revealed(const State& s) { return Clock::now() < s.revealed_until; }
 bool ControlsVisible(const State& s) {
   const std::string mode = REXCVAR_GET(touch_controls);
   if (mode == "off" || s.hidden_by_user || MenuOpen()) return false;
-  return mode == "on" || mode == "menu" || !GamepadConnected() || Revealed(s);
+  return mode == "on" || mode == "menu" || !PadInHand() || Revealed(s);
 }
 
 // Only the menu and portal buttons (touch_controls = menu): the rest is played with a controller.
 // (also while a touch revealed them next to a controller: only what reaches the menus).
 bool MenuButtonsOnly() {
   const std::string mode = REXCVAR_GET(touch_controls);
-  return mode == "menu" || (mode == "auto" && GamepadConnected());
+  return mode == "menu" || (mode == "auto" && PadInHand());
 }
 
 // Whether a control is offered in the current mode.
@@ -182,7 +201,7 @@ bool OverMenuWindow(const State& s, float x, float y) {
 bool EyeVisible() {
   const std::string mode = REXCVAR_GET(touch_controls);
   if (mode == "off") return false;
-  return mode == "on" || mode == "menu" || !GamepadConnected();
+  return mode == "on" || mode == "menu" || !PadInHand();
 }
 
 void UpdateLayout(State& s, float w, float h) {
@@ -286,7 +305,11 @@ TouchInputDriver::~TouchInputDriver() {
 }
 
 X_STATUS TouchInputDriver::Setup() {
-  return TouchControlsSupported() ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+  if (!TouchControlsSupported()) return X_STATUS_UNSUCCESSFUL;
+  // Once for the process (the game's input system and the portal menu's both set one up).
+  static std::once_flag watch;
+  std::call_once(watch, [] { SDL_AddEventWatch(WatchPadInput, nullptr); });
+  return X_STATUS_SUCCESS;
 }
 
 void TouchInputDriver::OnWindowAvailable(rex::ui::Window* window) {
@@ -421,15 +444,10 @@ void TouchInputDriver::OnTouchEvent(rex::ui::TouchEvent& e) {
       e.set_handled(true);
       return;
     }
-    // A controller is connected and the controls are hidden for it: a touch brings the menu and
-    // portal buttons for a few seconds (each touch keeps them).
-    const bool was_revealed = Revealed(s);
+    // A controller is connected and the controls are hidden for it: a touch on the game brings them all back, and
+    // this touch already counts (a thumb on the stick moves it at once). The controller's next input hides them.
     if (REXCVAR_GET(touch_controls) == "auto" && GamepadConnected() && !MenuOpen()) {
-      s.revealed_until = Clock::now() + std::chrono::seconds(6);
-      if (!was_revealed) {
-        e.set_handled(true);
-        return;
-      }
+      g_touch_in_hand.store(true, std::memory_order_relaxed);
     }
     if (!ControlsVisible(s)) return;
     int control = kNone;

@@ -31,20 +31,22 @@ bool build_attn(BuilderContext& ctx) {
 }
 
 bool build_sync(BuilderContext& ctx) {
-  // Memory barrier, x86 has strong ordering so this is a no-op
-  (void)ctx;
+  // A full memory barrier. The guest orders its accesses with it for the other threads.
+  ctx.println("\tstd::atomic_thread_fence(std::memory_order_seq_cst);");
   return true;
 }
 
 bool build_lwsync(BuilderContext& ctx) {
-  // Lightweight memory barrier, x86 has strong ordering so this is a no-op
-  (void)ctx;
+  // All but a store before a later load. x86 keeps that order by itself (no instruction there); ARM64 doesn't: a
+  // released lock or a filled queue entry could be seen before what it guards, and a game's job queue lost a job
+  // now and then (Trap Team on an Ayn Thor stood still for good).
+  ctx.println("\tstd::atomic_thread_fence(std::memory_order_acq_rel);");
   return true;
 }
 
 bool build_eieio(BuilderContext& ctx) {
-  // Enforce in-order execution of I/O, x86 has strong ordering so this is a no-op
-  (void)ctx;
+  // Orders stores (and I/O): nothing on x86, a barrier on ARM64 as for lwsync.
+  ctx.println("\tstd::atomic_thread_fence(std::memory_order_acq_rel);");
   return true;
 }
 

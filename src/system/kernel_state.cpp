@@ -161,6 +161,10 @@ void KernelState::SetProcessTLSVars(X_KPROCESS* process, uint32_t num_slots, uin
 }
 
 KernelState::~KernelState() {
+  // Ended threads waiting for the next thread start to be destroyed would otherwise be destroyed
+  // by a later kernel's first thread start, against this one.
+  XThread::ForgetEndedThreads();
+
   app_manager_.reset();
 
   // Stop the dispatch thread before touching the object table
@@ -1129,6 +1133,16 @@ void KernelState::BroadcastNotification(XNotificationID id, uint32_t data) {
   for (const auto& notify_listener : snapshot) {
     notify_listener->EnqueueNotification(id, data);
   }
+}
+
+void KernelState::BroadcastNotificationLater(XNotificationID id, uint32_t data,
+                                             std::chrono::milliseconds delay) {
+  auto global_lock = global_critical_region_.Acquire();
+  dispatch_queue_.push_back([this, id, data, delay]() {
+    rex::thread::Sleep(delay);
+    BroadcastNotification(id, data);
+  });
+  dispatch_cond_.notify_all();
 }
 
 void KernelState::CompleteOverlapped(uint32_t overlapped_ptr, X_RESULT result) {

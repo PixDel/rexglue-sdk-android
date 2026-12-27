@@ -27,6 +27,7 @@
 
 #include <rex/assert.h>
 #include <rex/graphics/command_processor.h>
+#include <rex/graphics/util/frame_pacing.h>
 #include <rex/graphics/d3d12/deferred_command_list.h>
 #include <rex/graphics/d3d12/graphics_system.h>
 #include <rex/graphics/d3d12/pipeline_cache.h>
@@ -363,7 +364,8 @@ class D3D12CommandProcessor : public CommandProcessor {
 
   void UpdateFixedFunctionState(const draw_util::ViewportInfo& viewport_info,
                                 const draw_util::Scissor& scissor, bool primitive_polygonal,
-                                reg::RB_DEPTHCONTROL normalized_depth_control);
+                                reg::RB_DEPTHCONTROL normalized_depth_control,
+                                uint32_t normalized_color_mask);
   void UpdateSystemConstantValues(bool shared_memory_is_uav, bool primitive_polygonal,
                                   uint32_t line_loop_closing_index, xenos::Endian index_endian,
                                   const draw_util::ViewportInfo& viewport_info,
@@ -465,6 +467,8 @@ class D3D12CommandProcessor : public CommandProcessor {
   // session (LogGpuWait), as the Vulkan backend does: near the whole frame time = the GPU is the limit.
   int64_t gpu_wait_us_ = 0;
   uint64_t gpu_wait_frames_ = 0;
+  FramePacing frame_pacing_;
+  SlowMinutes slow_minutes_;
   int64_t gpu_wait_since_us_ = 0;
   int gpu_wait_reports_ = 0;
   void LogGpuWait();
@@ -778,6 +782,9 @@ class D3D12CommandProcessor : public CommandProcessor {
   uint64_t pixel_constant_override_generation_ = 0;
   // pipeline_wait_budget_ms: how long this frame's draws have waited for pipelines so far.
   int64_t pipeline_wait_used_us_ = 0;
+  // For d3d12_pipeline_stats.
+  uint64_t pipeline_stats_frames_ = 0;
+  uint64_t pipeline_skipped_draws_ = 0;
   ConstantBufferBinding cbuffer_binding_bool_loop_;
   ConstantBufferBinding cbuffer_binding_fetch_;
   ConstantBufferBinding cbuffer_binding_descriptor_indices_vertex_;

@@ -11,11 +11,13 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cinttypes>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <unordered_set>
@@ -40,6 +42,7 @@
 #include <rex/memory/ring_buffer.h>
 #include <rex/memory/utils.h>
 #include <rex/stream.h>
+#include <rex/system/gpu_start_guard.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/user_module.h>
 #include <rex/ui/renderdoc_api.h>
@@ -460,11 +463,16 @@ void CommandProcessor::InitializeShaderStorage(const std::filesystem::path& cach
                                                uint32_t title_id, bool blocking) {}
 
 void CommandProcessor::CallInThread(std::function<void()> fn) {
-  if (pending_fns_.empty() && system::XThread::IsInThread(worker_thread_.get())) {
-    fn();
-  } else {
-    pending_fns_.push(std::move(fn));
+  {
+    std::lock_guard lock(pending_fns_mutex_);
+    if (!pending_fns_.empty() || !system::XThread::IsInThread(worker_thread_.get())) {
+      pending_fns_.push(std::move(fn));
+      has_pending_fns_.store(true, std::memory_order_release);
+      write_ptr_index_event_->Set();
+      return;
+    }
   }
+  fn();
 }
 
 void CommandProcessor::ClearCaches() {}
@@ -621,16 +629,54 @@ void CommandProcessor::SetDesiredSwapPostEffect(SwapPostEffect swap_post_effect)
   CallInThread([this, swap_post_effect]() { swap_post_effect_actual_ = swap_post_effect; });
 }
 
+namespace {
+
+// Adds the time from Start to its destruction to `ns`, and one to `count`.
+class GuestWaitTimer {
+ public:
+  GuestWaitTimer(uint64_t& ns, uint64_t& count) : ns_(ns), count_(count) {}
+  ~GuestWaitTimer() {
+    if (start_) {
+      ns_ += uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(
+                          std::chrono::steady_clock::now() - *start_)
+                          .count());
+      ++count_;
+    }
+  }
+  GuestWaitTimer(const GuestWaitTimer&) = delete;
+  GuestWaitTimer& operator=(const GuestWaitTimer&) = delete;
+
+  // Does nothing if it is running already.
+  void Start() {
+    if (!start_) {
+      start_ = std::chrono::steady_clock::now();
+    }
+  }
+
+ private:
+  uint64_t& ns_;
+  uint64_t& count_;
+  std::optional<std::chrono::steady_clock::time_point> start_;
+};
+
+}  // namespace
+
 void CommandProcessor::WorkerThreadMain() {
   if (!SetupContext()) {
+    system::NoteGpuFailed("its command processor could not be set up");
     rex::FatalError("Unable to setup command processor internal state");
     return;
   }
 
   while (worker_running_) {
-    while (!pending_fns_.empty()) {
-      auto fn = std::move(pending_fns_.front());
-      pending_fns_.pop();
+    while (has_pending_fns_.load(std::memory_order_acquire)) {
+      std::function<void()> fn;
+      {
+        std::lock_guard lock(pending_fns_mutex_);
+        fn = std::move(pending_fns_.front());
+        pending_fns_.pop();
+        has_pending_fns_.store(!pending_fns_.empty(), std::memory_order_release);
+      }
       fn();
     }
     if (HasReadBackRequest()) {
@@ -640,26 +686,25 @@ void CommandProcessor::WorkerThreadMain() {
     uint32_t write_ptr_index = write_ptr_index_.load();
     if (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index) {
       SCOPE_profile_cpu_i("gpu", "rex::graphics::CommandProcessor::Stall");
-      // We've run out of commands to execute.
-      // We spin here waiting for new ones, as the overhead of waiting on our
-      // event is too high.
+      GuestWaitTimer wait_timer(guest_waits_.ring_ns, guest_waits_.ring_count);
+      if (measure_guest_waits_) {
+        wait_timer.Start();
+      }
       PrepareForWait();
-      uint32_t loop_count = 0;
-      do {
-        // If we spin around too much, revert to a "low-power" state.
-        if (loop_count > 500) {
-          const int wait_time_ms = 5;
-          rex::thread::Wait(write_ptr_index_event_.get(), true,
-                            std::chrono::milliseconds(wait_time_ms));
-        }
-
-        rex::thread::MaybeYield();
-        loop_count++;
+      // Commands, host callbacks, readback and shutdown each signal the event.
+      // Keep the Windows alertable wait. This host worker can use a plain
+      // wait on POSIX, where alertable waits poll for guest APCs.
+      // A replacement ring can publish the same index as the old ring's read
+      // pointer. Service its generation even if both work signals coalesce.
+      while (worker_running_ && !has_pending_fns_.load(std::memory_order_acquire) &&
+             !HasReadBackRequest() && ring_generation_.load() == ring_generation_seen_ &&
+             (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index)) {
+        rex::thread::Wait(write_ptr_index_event_.get(), REX_PLATFORM_WIN32);
         write_ptr_index = write_ptr_index_.load();
-      } while (worker_running_ && pending_fns_.empty() && !HasReadBackRequest() &&
-               (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index));
+      }
       ReturnFromWait();
-      if (!worker_running_ || !pending_fns_.empty() || HasReadBackRequest()) {
+      if (!worker_running_ || has_pending_fns_.load(std::memory_order_acquire) ||
+          HasReadBackRequest()) {
         continue;
       }
     }
@@ -990,14 +1035,15 @@ void CommandProcessor::WriteRegisterRangeFromRing(memory::RingBuffer* ring, uint
   if (!num_registers) {
     return;
   }
-  memory::RingBuffer::ReadRange range = ring->BeginRead(size_t(num_registers) * sizeof(uint32_t));
-  if (range.first_length != 0) {
+  memory::RingBuffer::ReadRange range =
+      ring->BeginRead(size_t(num_registers) * sizeof(uint32_t));
+  if (range.first_length != 0) [[likely]] {
     uint32_t first_count = uint32_t(range.first_length / sizeof(uint32_t));
     WriteRegistersFromMem(base, reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(range.first)),
                           first_count);
     base += first_count;
   }
-  if (range.second_length != 0) {
+  if (range.second_length != 0) [[unlikely]] {
     WriteRegistersFromMem(base, reinterpret_cast<uint32_t*>(const_cast<uint8_t*>(range.second)),
                           uint32_t(range.second_length / sizeof(uint32_t)));
   }
@@ -1113,6 +1159,10 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
   reader.set_write_offset(write_index * sizeof(uint32_t));
   do {
     if (!ExecutePacket(&reader)) {
+      if (!worker_running_) {
+        // A wait packet stopped because the worker is shutting down: not a bad packet.
+        break;
+      }
       // This probably should be fatal - but we're going to continue anyways.
       REXGPU_ERROR("**** PRIMARY RINGBUFFER: Failed to execute packet.");
       assert_always();
@@ -1125,7 +1175,7 @@ uint32_t CommandProcessor::ExecutePrimaryBuffer(uint32_t read_index, uint32_t wr
   return write_index;
 }
 
-void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
+bool CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
   SCOPE_profile_cpu_f("gpu");
 
   // Execute commands!
@@ -1133,12 +1183,18 @@ void CommandProcessor::ExecuteIndirectBuffer(uint32_t ptr, uint32_t count) {
   reader.set_write_offset(count * sizeof(uint32_t));
   do {
     if (!ExecutePacket(&reader)) {
+      if (!worker_running_) {
+        // A wait packet stopped because the worker is shutting down: not a bad packet, but the
+        // primary ring must stop too.
+        return false;
+      }
       // Return up a level if we encounter a bad packet.
       REXGPU_ERROR("**** INDIRECT RINGBUFFER: Failed to execute packet.");
       assert_always();
       break;
     }
   } while (reader.read_count());
+  return true;
 }
 
 void CommandProcessor::ExecutePacket(uint32_t ptr, uint32_t count) {
@@ -1147,6 +1203,10 @@ void CommandProcessor::ExecutePacket(uint32_t ptr, uint32_t count) {
   reader.set_write_offset(count * sizeof(uint32_t));
   do {
     if (!ExecutePacket(&reader)) {
+      if (!worker_running_) {
+        // A wait packet stopped because the worker is shutting down: not a bad packet.
+        break;
+      }
       REXGPU_ERROR("**** ExecutePacket: Failed to execute packet.");
       assert_always();
       break;
@@ -1333,6 +1393,13 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, uint32_t p
       break;
     case PM4_EVENT_WRITE_ZPD:
       PassSignalGate();
+      // Whether a game uses occlusion queries at all: Native answers them with a fixed count.
+      ++occlusion_query_events_;
+      if (occlusion_query_events_ == occlusion_query_events_log_at_) {
+        REXGPU_INFO("Occlusion queries: {} begin and end commands from the game so far",
+                    occlusion_query_events_);
+        occlusion_query_events_log_at_ *= 100;
+      }
       result = ExecutePacketType3_EVENT_WRITE_ZPD(reader, packet, count);
       break;
     case PM4_DRAW_INDX:
@@ -1496,6 +1563,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader, ui
   uint32_t frontbuffer_height = reader->ReadAndSwap<uint32_t>();
   reader->AdvanceRead((count - 4) * sizeof(uint32_t));
 
+  draw_list_.Swap(frontbuffer_width, frontbuffer_height);
   // With host rendering off the presenter is not shown (the renderer that draws presents itself): its guest output
   // refresh (the frontbuffer requested from the texture cache, a copy) and the host submission a swap ends were a
   // tenth of this thread's time in Kameo (sync_only_lean). The swap's count, observer and pacing below stay.
@@ -1528,8 +1596,8 @@ bool CommandProcessor::ExecutePacketType3_INDIRECT_BUFFER(memory::RingBuffer* re
   uint32_t list_length = reader->ReadAndSwap<uint32_t>();
   assert_zero(list_length & ~0xFFFFF);
   list_length &= 0xFFFFF;
-  ExecuteIndirectBuffer(GpuToCpu(list_ptr), list_length);
-  return true;
+  // False when shutdown stopped the indirect buffer; the primary ring loop then ends quietly.
+  return ExecuteIndirectBuffer(GpuToCpu(list_ptr), list_length);
 }
 
 // How often WAIT_REG_MEM reads the value again while it waits, in microseconds (with vsync on).
@@ -1550,6 +1618,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
   bool is_memory = (wait_info & 0x10) != 0;
 
   bool matched = false;
+  GuestWaitTimer wait_timer(guest_waits_.packet_ns, guest_waits_.packet_count);
   do {
     uint32_t value = 0;
     if (is_memory) {
@@ -1590,6 +1659,9 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         break;
     }
     if (!matched) {
+      if (measure_guest_waits_) {
+        wait_timer.Start();
+      }
       // The value may be the CPU's to write after a read back it is waiting for.
       if (HasReadBackRequest()) {
         ServeReadBackRequest();
@@ -1616,6 +1688,11 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
         }
       } else {
         rex::thread::MaybeYield();
+        // A register only the vblank callback writes never changes once vblanks stop at
+        // shutdown, so the short wait has to notice shutdown too.
+        if (!worker_running_) {
+          return false;
+        }
       }
     }
   } while (!matched);
@@ -1985,6 +2062,12 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader, uint32
       draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
                                  is_indexed ? &index_buffer_info : nullptr, major_mode_explicit);
       draw_issued = draw_succeeded;
+      if (draw_list_.running()) {
+        draw_list_.Draw(*register_file_, active_vertex_shader_, active_pixel_shader_,
+                        uint32_t(vgt_draw_initiator.prim_type), vgt_draw_initiator.num_indices,
+                        is_indexed ? index_buffer_info.guest_base : 0, uint32_t(index_buffer_info.format),
+                        draw_succeeded);
+      }
       if (!draw_succeeded) {
         auto vgt_output_path_cntl = register_file_->Get<reg::VGT_OUTPUT_PATH_CNTL>();
         auto vgt_hos_cntl = register_file_->Get<reg::VGT_HOS_CNTL>();

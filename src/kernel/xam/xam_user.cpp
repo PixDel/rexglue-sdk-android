@@ -22,6 +22,8 @@
 #include <rex/types.h>
 #include <rex/string.h>
 #include <rex/system/kernel_state.h>
+#include <rex/system/system_link.h>
+#include <rex/system/xam/profile_users.h>
 #include <rex/system/xam/user_profile.h>
 #include <rex/system/xenumerator.h>
 #include <rex/system/xio.h>
@@ -36,6 +38,15 @@ namespace xam {
 using namespace rex::system;
 using namespace rex::system::xam;
 
+namespace {
+
+// User 0, and the user a game's sign-in screen was for (profile_users.h).
+bool HasProfile(uint32_t user_index) {
+  return profile_users().SignedIn(user_index);
+}
+
+}  // namespace
+
 i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
   assert_true(type_mask == 1 || type_mask == 2 || type_mask == 3 || type_mask == 4 ||
               type_mask == 7);
@@ -45,7 +56,7 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
   uint32_t result = X_E_NO_SUCH_USER;
   uint64_t xuid = 0;
   if (user_index < 4) {
-    if (user_index == 0) {
+    if (HasProfile(user_index)) {
       const auto& user_profile = REX_KERNEL_STATE()->user_profile();
       auto type = user_profile->type() & type_mask;
       if (type & (2 | 4)) {
@@ -55,6 +66,10 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
       } else if (type & 1) {
         // maybe offline profile?
         xuid = user_profile->xuid();
+        result = X_E_SUCCESS;
+      }
+      if (system_link::enabled()) {
+        xuid = system_link::player_id();
         result = X_E_SUCCESS;
       }
     }
@@ -68,9 +83,9 @@ i32 XamUserGetXUID_entry(u32 user_index, u32 type_mask, mapped_u64 xuid_ptr) {
 u32 XamUserGetSigninState_entry(u32 user_index) {
   uint32_t signin_state = 0;
   if (user_index < 4) {
-    if (user_index == 0) {
+    if (HasProfile(user_index)) {
       const auto& user_profile = REX_KERNEL_STATE()->user_profile();
-      signin_state = user_profile->signin_state();
+      signin_state = system_link::live() ? 2 : user_profile->signin_state();
     }
   }
   return signin_state;
@@ -92,13 +107,13 @@ i32 XamUserGetSigninInfo_entry(u32 user_index, u32 flags, ppc_ptr_t<X_USER_SIGNI
   }
 
   std::memset(info, 0, sizeof(X_USER_SIGNIN_INFO));
-  if (user_index) {
+  if (!HasProfile(user_index)) {
     return X_E_NO_SUCH_USER;
   }
 
   const auto& user_profile = REX_KERNEL_STATE()->user_profile();
-  info->xuid = user_profile->xuid();
-  info->signin_state = user_profile->signin_state();
+  info->xuid = system_link::enabled() ? system_link::player_id() : user_profile->xuid();
+  info->signin_state = system_link::live() ? 2 : user_profile->signin_state();
   rex::string::copy_truncating(info->name, user_profile->name(), rex::countof(info->name));
   return X_E_SUCCESS;
 }
@@ -108,7 +123,7 @@ u32 XamUserGetName_entry(u32 user_index, mapped_string buffer, u32 buffer_len) {
     return X_E_INVALIDARG;
   }
 
-  if (user_index) {
+  if (!HasProfile(user_index)) {
     return X_E_NO_SUCH_USER;
   }
 
@@ -123,7 +138,7 @@ u32 XamUserGetGamerTag_entry(u32 user_index, mapped_wstring buffer, u32 buffer_l
     return X_E_INVALIDARG;
   }
 
-  if (user_index) {
+  if (!HasProfile(user_index)) {
     return X_E_NO_SUCH_USER;
   }
 
@@ -211,8 +226,7 @@ uint32_t XamUserReadProfileSettingsEx(uint32_t title_id, uint32_t user_index, ui
   // Title ID = 0 means us.
   // 0xfffe07d1 = profile?
 
-  if (!xuids && user_index) {
-    // Only support user 0.
+  if (!xuids && !HasProfile(user_index)) {
     if (overlapped) {
       REX_KERNEL_STATE()->CompleteOverlappedImmediate(
           REX_KERNEL_MEMORY()->HostToGuestVirtual(overlapped), X_ERROR_NO_SUCH_USER);
@@ -308,8 +322,7 @@ u32 XamUserWriteProfileSettings_entry(u32 title_id, u32 user_index, u32 setting_
     return X_ERROR_INVALID_PARAMETER;
   }
 
-  if (user_index) {
-    // Only support user 0.
+  if (!HasProfile(user_index)) {
     if (overlapped) {
       REX_KERNEL_STATE()->CompleteOverlappedImmediate(overlapped.guest_address(),
                                                       X_ERROR_NO_SUCH_USER);
@@ -377,18 +390,18 @@ u32 XamUserCheckPrivilege_entry(u32 user_index, u32 mask, mapped_u32 out_value) 
       return X_ERROR_INVALID_PARAMETER;
     }
 
-    if (user_index) {
+    if (!HasProfile(user_index)) {
       return X_ERROR_NO_SUCH_USER;
     }
   }
 
   // If we deny everything, games should hopefully not try to do stuff.
-  *out_value = 0;
+  *out_value = system_link::enabled() ? 1 : 0;
   return X_ERROR_SUCCESS;
 }
 
 u32 XamUserContentRestrictionGetFlags_entry(u32 user_index, mapped_u32 out_flags) {
-  if (user_index) {
+  if (!HasProfile(user_index)) {
     return X_ERROR_NO_SUCH_USER;
   }
 
@@ -399,7 +412,7 @@ u32 XamUserContentRestrictionGetFlags_entry(u32 user_index, mapped_u32 out_flags
 
 u32 XamUserContentRestrictionGetRating_entry(u32 user_index, u32 unk1, mapped_u32 out_unk2,
                                              mapped_u32 out_unk3) {
-  if (user_index) {
+  if (!HasProfile(user_index)) {
     return X_ERROR_NO_SUCH_USER;
   }
 
@@ -430,7 +443,7 @@ u32 XamUserGetMembershipTier_entry(u32 user_index) {
   if (user_index >= 4) {
     return X_ERROR_INVALID_PARAMETER;
   }
-  if (user_index) {
+  if (!HasProfile(user_index)) {
     return X_ERROR_NO_SUCH_USER;
   }
   return 6 /* 6 appears to be Gold */;
@@ -444,7 +457,7 @@ u32 XamUserAreUsersFriends_entry(u32 user_index, u32 unk1, u32 unk2, mapped_u32 
   if (user_index >= 4) {
     result = X_ERROR_INVALID_PARAMETER;
   } else {
-    if (user_index == 0) {
+    if (HasProfile(user_index)) {
       const auto& user_profile = REX_KERNEL_STATE()->user_profile();
       if (user_profile->signin_state() == 0) {
         result = X_ERROR_NOT_LOGGED_ON;
@@ -480,11 +493,17 @@ u32 XamShowSigninUI_entry(u32 unk, u32 unk_mask) {
 
   // To fix game modes that display a 4 profile signin UI (even if playing
   // alone):
+  // The controller that asked gets the profile, so a game started with the second one saves (profile_users.h).
+  const uint32_t user = profile_users().SignIn();
+  REXKRNL_INFO("Sign-in: the profile is there for controller {} now", user + 1);
   // XN_SYS_SIGNINCHANGED
-  REX_KERNEL_STATE()->BroadcastNotification(0x0000000A, 1);
+  REX_KERNEL_STATE()->BroadcastNotification(0x0000000A, profile_users().mask());
   // Games seem to sit and loop until we trigger this notification:
-  // XN_SYS_UI (off)
-  REX_KERNEL_STATE()->BroadcastNotification(0x00000009, 0);
+  // XN_SYS_UI (off). Not in the same moment as the one above: on the console the player closes the screen later, and
+  // Spyro's Adventure throws away what else is in its queue when somebody signed in. With both in one frame (30 FPS, a
+  // stutter) the "off" was lost and the title waited for it for ever. The order stays: Giants looks who is signed in
+  // when the "off" comes.
+  REX_KERNEL_STATE()->BroadcastNotificationLater(0x00000009, 0, std::chrono::milliseconds(300));
   return X_ERROR_SUCCESS;
 }
 

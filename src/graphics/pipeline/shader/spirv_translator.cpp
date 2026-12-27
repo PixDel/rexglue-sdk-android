@@ -28,7 +28,8 @@
 #include <rex/string/buffer.h>
 
 // dxbc_translator.cpp: the pixel position at resolution scale as each host pixel's centre.
-REXCVAR_DECLARE(bool, draw_resolution_scaled_pixel_position_centered);
+
+REXCVAR_DECLARE(int32_t, shader_cache_salt);  // flags.cpp
 
 namespace rex::graphics {
 
@@ -640,6 +641,10 @@ void SpirvShaderTranslator::StartTranslation() {
     main_loop_pc_current = builder_->createOp(spv::OpPhi, type_int_, id_vector_temp_);
   }
   uint_vector_temp_.clear();
+  if (const int32_t salt = REXCVAR_GET(shader_cache_salt)) {
+    // An unused constant is enough for another module.
+    builder_->makeUintConstant(0x5A170000u + uint32_t(salt));
+  }
   builder_->createLoopMerge(main_loop_exit_, main_loop_continue_, spv::LoopControlDontUnrollMask,
                             uint_vector_temp_);
   builder_->createBranch(&main_loop_body);
@@ -2916,8 +2921,12 @@ void SpirvShaderTranslator::StartFragmentShaderBeforeMain() {
   // TODO(Triang3l): More conditions - alpha to coverage (if RT 0 is written,
   // and there's no early depth / stencil), depth writing in the fragment shader
   // (per-sample if supported).
-  bool memexport_resolution_scaled = current_shader().memexport_eM_written() &&
-                                     (draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1);
+  const uint32_t pixel_scale_x =
+      GetSpirvShaderModification().pixel.resolution_scale_native ? 1u : draw_resolution_scale_x_;
+  const uint32_t pixel_scale_y =
+      GetSpirvShaderModification().pixel.resolution_scale_native ? 1u : draw_resolution_scale_y_;
+  bool memexport_resolution_scaled =
+      current_shader().memexport_eM_written() && (pixel_scale_x > 1 || pixel_scale_y > 1);
   if (edram_fragment_shader_interlock_ || param_gen_needed || memexport_resolution_scaled ||
       float24_depth_from_fragment_coordinates || alpha_to_coverage_possible) {
     input_fragment_coordinates_ = builder_->createVariable(spv::NoPrecision, spv::StorageClassInput,
@@ -3113,10 +3122,15 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
     return;
   }
 
+  const uint32_t pixel_scale_x =
+      GetSpirvShaderModification().pixel.resolution_scale_native ? 1u : draw_resolution_scale_x_;
+  const uint32_t pixel_scale_y =
+      GetSpirvShaderModification().pixel.resolution_scale_native ? 1u : draw_resolution_scale_y_;
+
   if (current_shader().memexport_eM_written()) {
     // Make sure memexport is done only once for a guest pixel.
     uint32_t resolution_scaled_axes =
-        uint32_t(draw_resolution_scale_x_ > 1) | (uint32_t(draw_resolution_scale_y_ > 1) << 1);
+        uint32_t(pixel_scale_x > 1) | (uint32_t(pixel_scale_y > 1) << 1);
     if (resolution_scaled_axes) {
       assert_true(input_fragment_coordinates_ != spv::NoResult);
       spv::Id memexport_allowed = spv::NoResult;
@@ -3133,11 +3147,11 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
         spv::Id position_mod = builder_->createBinOp(
             spv::OpUMod, type_uint_,
             builder_->createUnaryOp(spv::OpConvertFToU, type_uint_, position),
-            builder_->makeUintConstant(i ? draw_resolution_scale_y_ : draw_resolution_scale_x_));
+            builder_->makeUintConstant(i ? pixel_scale_y : pixel_scale_x));
         spv::Id position_is_center =
             builder_->createBinOp(spv::OpIEqual, type_bool_, position_mod,
-                                  builder_->makeUintConstant(i ? (draw_resolution_scale_y_ >> 1)
-                                                               : (draw_resolution_scale_x_ >> 1)));
+                                  builder_->makeUintConstant(i ? (pixel_scale_y >> 1)
+                                                               : (pixel_scale_x >> 1)));
         memexport_allowed = memexport_allowed != spv::NoResult
                                 ? builder_->createBinOp(spv::OpLogicalAnd, type_bool_,
                                                         memexport_allowed, position_is_center)
@@ -3225,6 +3239,10 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
     // that adds the D3D9 half texel then reads a host pixel off: SSARecomp #40's ghost outline, on Vulkan
     // still (Core of Light #76). The first host pixel lands a little below 0 and is clamped: the sign
     // bits carry flags below.
+    // Per shader, as in dxbc_translator.cpp: draw_resolution_scaled_pixel_position_corner_shaders keeps the
+    // corner for passes that floor the position into a table index (Core of Light #205). Asked once, on the
+    // first scaled axis (a listed shader logs a line).
+    int centered = -1;
     auto unscale = [&](spv::Id position, float scale) -> spv::Id {
       if (scale <= 1.0f) {
         return position;
@@ -3232,7 +3250,10 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
       const float inverse = 1.0f / scale;
       position = builder_->createNoContractionBinOp(spv::OpFMul, type_float_, position,
                                                     builder_->makeFloatConstant(inverse));
-      if (REXCVAR_GET(draw_resolution_scaled_pixel_position_centered)) {
+      if (centered < 0) {
+        centered = PixelPositionCentered() ? 1 : 0;
+      }
+      if (centered) {
         position = builder_->createNoContractionBinOp(spv::OpFAdd, type_float_, position,
                                                       builder_->makeFloatConstant(0.5f * inverse - 0.5f));
         position = builder_->createBinBuiltinCall(type_float_, ext_inst_glsl_std_450_, GLSLstd450FMax,
@@ -3265,7 +3286,7 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
       param_gen_x = builder_->createNoContractionBinOp(spv::OpFMul, type_float_, param_gen_x,
                                                        load_pixel_position_scale_reciprocal(0));
     } else {
-      param_gen_x = unscale(param_gen_x, shader_resolution_scale_x_);
+      param_gen_x = unscale(param_gen_x, pixel_scale_x > 1 ? shader_resolution_scale_x_ : 1.0f);
     }
     param_gen_x = builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_,
                                                    GLSLstd450FAbs, param_gen_x);
@@ -3302,7 +3323,7 @@ void SpirvShaderTranslator::StartFragmentShaderInMain() {
       param_gen_y = builder_->createNoContractionBinOp(spv::OpFMul, type_float_, param_gen_y,
                                                        load_pixel_position_scale_reciprocal(1));
     } else {
-      param_gen_y = unscale(param_gen_y, shader_resolution_scale_y_);
+      param_gen_y = unscale(param_gen_y, pixel_scale_y > 1 ? shader_resolution_scale_y_ : 1.0f);
     }
     param_gen_y = builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_,
                                                    GLSLstd450FAbs, param_gen_y);

@@ -17,6 +17,7 @@ set(REXSYSTEM_SOURCES
     xnotifylistener.cpp
     xenumerator.cpp
     xsocket.cpp
+    system_link.cpp
     xsymboliclink.cpp
     xobject.cpp
     xmodule.cpp
@@ -43,8 +44,10 @@ set(REXSYSTEM_SOURCES
     module.cpp
     function_dispatcher.cpp
     gpu_plugin_loader.cpp
+    gpu_start_guard.cpp
     shader_constant_overrides.cpp
     texture_patch.cpp
+    draw_list_request.cpp
     edram_layout.cpp
     frame_gate.cpp
     thread.cpp

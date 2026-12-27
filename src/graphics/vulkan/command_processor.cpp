@@ -29,6 +29,7 @@
 
 #include <SPIRV/GlslangToSpv.h>
 #include <glslang/Public/ShaderLang.h>
+#include <rex/thread/wait_stats.h>
 #include <rex/assert.h>
 #include <rex/cvar.h>
 #include <rex/dbg.h>
@@ -5545,19 +5546,25 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(uint64_t await_su
 }
 
 // The frames that began and the CPU's blocking waits for the GPU over a window, logged 30 s and 2 min after the first
-// frame, then every 10 min, 8 lines at most (Core of Light #136: Spyro's Adventure at ~30 FPS on Linux / RADV and the
+// frame, then every 10 min for the whole run (until Core of Light #206 8 lines at most, and a lag 80 minutes into a
+// session had no numbers; Core of Light #136: Spyro's Adventure at ~30 FPS on Linux / RADV and the
 // Steam Deck while Windows ran it at over 200; the log couldn't say whether the GPU was the limit). A wait near the
 // whole frame time means the GPU is the limit; a small one, something on the CPU side.
 void VulkanCommandProcessor::LogGpuWait() {
   const int64_t now_us =
       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  frame_pacing_.Frame(now_us);
+  if (SlowMinutes::Minute minute; slow_minutes_.Frame(now_us, uint64_t(gpu_wait_us_), minute)) {
+    REXGPU_INFO("Vulkan: {} {:.1f} FPS in the last minute (best so far {:.1f}), {:.0f} % of it waiting for the GPU",
+                minute.slow ? "slow," : "back to speed,", minute.fps, minute.best_fps, minute.wait_percent);
+  }
   if (gpu_wait_since_us_ == 0) {
     gpu_wait_since_us_ = now_us;
     gpu_wait_us_ = 0;
     gpu_wait_frames_ = 0;
+    rex::thread::LogWaitStats(0);  // the baseline: the wait counts from the first frame on
     return;
   }
-  if (gpu_wait_reports_ >= 8) return;
   const int64_t window_us = gpu_wait_reports_ == 0 ? 30000000 : gpu_wait_reports_ == 1 ? 90000000 : 600000000;
   const int64_t span_us = now_us - gpu_wait_since_us_;
   if (span_us < window_us || gpu_wait_frames_ == 0) return;
@@ -5566,6 +5573,13 @@ void VulkanCommandProcessor::LogGpuWait() {
   REXGPU_INFO("Vulkan: {:.1f} FPS over {:.0f} s, {:.2f} ms per frame, of it {:.2f} ms waiting for the GPU ({:.0f} %)",
               gpu_wait_frames_ * 1000000.0 / double(span_us), span_us / 1000000.0, frame_ms, wait_ms,
               frame_ms > 0 ? 100.0 * wait_ms / frame_ms : 0.0);
+  // How even they came: an average hides stutters.
+  const FramePacing::Summary pacing = frame_pacing_.Summarize();
+  REXGPU_INFO("Vulkan: 1 % low {:.1f} FPS, 0.1 % low {:.1f} FPS, worst frame {:.0f} ms, {} of {} frames over twice the median of {:.1f} ms",
+              pacing.low_1_fps, pacing.low_01_fps, pacing.worst_ms, pacing.stutters, pacing.frames, pacing.median_ms);
+  frame_pacing_.Reset();
+  // Which threads spent that window in the guest's wait loops, and how (Core of Light #136).
+  rex::thread::LogWaitStats(span_us / 1000000.0);
   ++gpu_wait_reports_;
   gpu_wait_since_us_ = now_us;
   gpu_wait_us_ = 0;

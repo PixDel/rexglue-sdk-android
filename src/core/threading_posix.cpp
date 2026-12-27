@@ -421,6 +421,11 @@ void Sleep(std::chrono::microseconds duration) {
   } while (ret == -1 && errno == EINTR);
 }
 
+void Nap(std::chrono::microseconds duration) {
+  // nanosleep keeps microseconds here (no timer tick to round to).
+  Sleep(duration);
+}
+
 // TODO(bwrsandman) Implement by allowing alert interrupts from IO operations
 thread_local bool alertable_state_ = false;
 bool DispatchCurrentThreadUserCallback();
@@ -1303,6 +1308,15 @@ class PosixCondition<Thread> : public PosixConditionBase {
   static void* ThreadStartRoutine(void* parameter);
   inline bool signaled() const override { return signaled_; }
   inline void post_execution() override {
+    // Once: every successful wait on an ended thread comes here (a guest wait on its handle, and
+    // XThread's release of ended threads waits on it too), and a second pthread_join of the same
+    // thread is undefined. glibc blocked in it for good: the Linux builds of Swap Force to
+    // Imaginators hung at start-up in XThread::Create -> Wait -> pthread_join, at the first thread
+    // start after an ended thread the game had waited for (2026-12-11). Callers hold mutex_.
+    if (joined_) {
+      return;
+    }
+    joined_ = true;
     if (thread_) {
       pthread_join(thread_, nullptr);
     }
@@ -1316,6 +1330,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
 #endif
   }
   pthread_t thread_;
+  bool joined_ = false;  // post_execution ran: joined, semaphore gone (protected by mutex_)
   bool signaled_;
   int exit_code_;
   State state_;             // Protected by state_mutex_

@@ -14,9 +14,9 @@
 #include <atomic>
 #include <condition_variable>
 #include <mutex>
-#include <thread>
 #include <queue>
 #include <stack>
+#include <thread>
 
 #include <rex/audio/audio_driver.h>
 #include <rex/thread.h>
@@ -37,6 +37,10 @@ class SDLAudioDriver : public AudioDriver {
 
  protected:
   static bool SDLCALL AppStateWatch(void* userdata, SDL_Event* event);  // Android: pause in the background
+  bool OpenDevice();
+  // Without a sound device: the same callback on a clock of our own, its samples thrown away.
+  bool StartSilent();
+  void SilentLoop();
   static void SDLCallback(void* userdata, SDL_AudioStream* stream, int additional_amount,
                           int total_amount);
 
@@ -45,6 +49,8 @@ class SDLAudioDriver : public AudioDriver {
   SDL_AudioStream* sdl_stream_ = nullptr;
   SDL_AudioDeviceID held_device_ = 0;  // Android: the output held open at the guest's rate
   bool sdl_initialized_ = false;
+  std::thread silent_thread_;
+  std::atomic<bool> silent_running_{false};
   uint8_t sdl_device_channels_ = 0;
   // The endpoint's buffer in sample frames (what one callback asks for), 0 if SDL didn't say, and
   // the frames to queue for it (wanted_queued_frames).

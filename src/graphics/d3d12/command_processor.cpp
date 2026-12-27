@@ -16,6 +16,7 @@
 #include <sstream>
 #include <utility>
 
+#include <rex/thread/wait_stats.h>
 #include <rex/assert.h>
 #include <rex/cvar.h>
 #include <rex/dbg.h>
@@ -42,6 +43,8 @@
 REXCVAR_DECLARE(bool, present_use_actual_aspect);
 // Defined in ui/window.cpp.
 REXCVAR_DECLARE(std::string, resolution);
+// Defined in d3d12/pipeline_cache.cpp.
+REXCVAR_DECLARE(bool, d3d12_await_pipelines_at_submission_end);
 
 REXCVAR_DEFINE_BOOL(d3d12_bindless, true, "GPU/D3D12", "Use bindless resources where available")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
@@ -82,6 +85,9 @@ REXCVAR_DEFINE_BOOL(d3d12_register_ranges_bulk, true, "GPU/D3D12",
                     "on a write)")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
+REXCVAR_DEFINE_BOOL(d3d12_pipeline_stats, false, "GPU/D3D12",
+                    "Log every 300 frames how many pipelines were created, how long the driver "
+                    "took for them and how many draws were skipped because of them");
 REXCVAR_DEFINE_INT32(pipeline_wait_budget_ms, 4, "GPU",
                      "With async shader compilation: how long per frame draws may wait for a "
                      "pipeline still being created before they are skipped (0 = skip at once)")
@@ -2014,6 +2020,15 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   InvalidateAllVertexBufferResidency();
   // A new frame gets the whole pipeline_wait_budget_ms again.
   pipeline_wait_used_us_ = 0;
+  if (REXCVAR_GET(d3d12_pipeline_stats) && ++pipeline_stats_frames_ % 300 == 0) {
+    const PipelineCache::CreationStats stats = pipeline_cache_->TakeCreationStats();
+    REXGPU_INFO(
+        "D3D12 pipelines (frame {}): {} new, {} ms in the driver (longest {} ms), {} ms "
+        "translating shaders, {} draws skipped",
+        pipeline_stats_frames_, stats.pipelines, stats.creation_us / 1000,
+        stats.creation_max_us / 1000, stats.translation_us / 1000,
+        std::exchange(pipeline_skipped_draws_, 0));
+  }
 
   if (!graphics_system_)
     return;
@@ -2567,6 +2582,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
                                     .count();
     }
     if (!waited) {
+      ++pipeline_skipped_draws_;
       return true;
     }
   }
@@ -2672,7 +2688,8 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
   scissor.extent[1] *= draw_resolution_scale_y;
 
   // Update viewport, scissor, blend factor and stencil reference.
-  UpdateFixedFunctionState(viewport_info, scissor, primitive_polygonal, normalized_depth_control);
+  UpdateFixedFunctionState(viewport_info, scissor, primitive_polygonal, normalized_depth_control,
+                           normalized_color_mask);
 
   // Update system constants before uploading them.
   // TODO(Triang3l): With ROV, pass the disabled render target mask for safety.
@@ -3578,18 +3595,24 @@ void D3D12CommandProcessor::LogDeviceRemovalDiagnostics(ID3D12Device* device, HR
 }
 
 // The frames that began and the CPU's blocking waits for the GPU over a window, logged 30 s and 2 min after the first
-// frame, then every 10 min, 8 lines at most; the Vulkan backend's LogGpuWait does the same (Core of Light #136). A
+// frame, then every 10 min for the whole run; the Vulkan backend's LogGpuWait does the same (Core of Light #136; until
+// #206 it stopped after 8 lines, and a Trap Team lag 80 minutes into a session had no numbers). A
 // wait near the whole frame time means the GPU is the limit; a small one, something on the CPU side.
 void D3D12CommandProcessor::LogGpuWait() {
   const int64_t now_us =
       std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now().time_since_epoch()).count();
+  frame_pacing_.Frame(now_us);
+  if (SlowMinutes::Minute minute; slow_minutes_.Frame(now_us, uint64_t(gpu_wait_us_), minute)) {
+    REXGPU_INFO("D3D12: {} {:.1f} FPS in the last minute (best so far {:.1f}), {:.0f} % of it waiting for the GPU",
+                minute.slow ? "slow," : "back to speed,", minute.fps, minute.best_fps, minute.wait_percent);
+  }
   if (gpu_wait_since_us_ == 0) {
     gpu_wait_since_us_ = now_us;
     gpu_wait_us_ = 0;
     gpu_wait_frames_ = 0;
+    rex::thread::LogWaitStats(0);  // the baseline: the wait counts from the first frame on
     return;
   }
-  if (gpu_wait_reports_ >= 8) return;
   const int64_t window_us = gpu_wait_reports_ == 0 ? 30000000 : gpu_wait_reports_ == 1 ? 90000000 : 600000000;
   const int64_t span_us = now_us - gpu_wait_since_us_;
   if (span_us < window_us || gpu_wait_frames_ == 0) return;
@@ -3598,6 +3621,13 @@ void D3D12CommandProcessor::LogGpuWait() {
   REXGPU_INFO("D3D12: {:.1f} FPS over {:.0f} s, {:.2f} ms per frame, of it {:.2f} ms waiting for the GPU ({:.0f} %)",
               gpu_wait_frames_ * 1000000.0 / double(span_us), span_us / 1000000.0, frame_ms, wait_ms,
               frame_ms > 0 ? 100.0 * wait_ms / frame_ms : 0.0);
+  // How even they came: an average hides stutters.
+  const FramePacing::Summary pacing = frame_pacing_.Summarize();
+  REXGPU_INFO("D3D12: 1 % low {:.1f} FPS, 0.1 % low {:.1f} FPS, worst frame {:.0f} ms, {} of {} frames over twice the median of {:.1f} ms",
+              pacing.low_1_fps, pacing.low_01_fps, pacing.worst_ms, pacing.stutters, pacing.frames, pacing.median_ms);
+  frame_pacing_.Reset();
+  // Which threads spent that window in the guest's wait loops, and how (Core of Light #136).
+  rex::thread::LogWaitStats(span_us / 1000000.0);
   ++gpu_wait_reports_;
   gpu_wait_since_us_ = now_us;
   gpu_wait_us_ = 0;
@@ -3943,7 +3973,12 @@ void D3D12CommandProcessor::ShutdownSubmitThread() {
 }
 
 bool D3D12CommandProcessor::CanEndSubmissionImmediately() const {
-  return !submission_open_ || !pipeline_cache_->IsCreatingPipelines();
+  // With async shader compilation the end of a submission doesn't wait for the pipelines still being
+  // created (PipelineCache::EndSubmission; draws whose pipeline isn't there yet are skipped), so it can
+  // end at once (upstream rexglue-sdk 55b0e8cc, #557).
+  return !submission_open_ || !pipeline_cache_->IsCreatingPipelines() ||
+         (REXCVAR_GET(async_shader_compilation) &&
+          !REXCVAR_GET(d3d12_await_pipelines_at_submission_end));
 }
 
 void D3D12CommandProcessor::ClearCommandAllocatorCache() {
@@ -3965,7 +4000,8 @@ void D3D12CommandProcessor::ClearCommandAllocatorCache() {
 
 void D3D12CommandProcessor::UpdateFixedFunctionState(
     const draw_util::ViewportInfo& viewport_info, const draw_util::Scissor& scissor,
-    bool primitive_polygonal, reg::RB_DEPTHCONTROL normalized_depth_control) {
+    bool primitive_polygonal, reg::RB_DEPTHCONTROL normalized_depth_control,
+    uint32_t normalized_color_mask) {
 #if XE_GPU_FINE_GRAINED_DRAW_SCOPES
   SCOPE_profile_cpu_f("gpu");
 #endif  // XE_GPU_FINE_GRAINED_DRAW_SCOPES
@@ -3998,6 +4034,18 @@ void D3D12CommandProcessor::UpdateFixedFunctionState(
         regs.Get<float>(XE_GPU_REG_RB_BLEND_BLUE),
         regs.Get<float>(XE_GPU_REG_RB_BLEND_ALPHA),
     };
+    // The pipelines' blend factor is the constant of the same channel, for the guest's constant alpha too (pipeline_cache.cpp
+    // kBlendFactorMap): give every channel the alpha for a draw that blends colors with it.
+    reg::RB_BLENDCONTROL blend_controls[xenos::kMaxColorRenderTargets];
+    for (uint32_t i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+      blend_controls[i] =
+          regs.Get<reg::RB_BLENDCONTROL>(reg::RB_BLENDCONTROL::rt_register_indices[i]);
+    }
+    if (draw_util::IsBlendConstantAlphaReplicated(blend_controls, normalized_color_mask)) {
+      blend_factor[0] = blend_factor[3];
+      blend_factor[1] = blend_factor[3];
+      blend_factor[2] = blend_factor[3];
+    }
     // std::memcmp instead of != so in case of NaN, every draw won't be
     // invalidating it.
     ff_blend_factor_update_needed_ |=

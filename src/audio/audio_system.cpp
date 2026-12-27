@@ -9,9 +9,13 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <algorithm>
+#include <chrono>
+
 #include <rex/assert.h>
 #include <rex/audio/audio_driver.h>
 #include <rex/audio/audio_system.h>
+#include <rex/audio/callback_pace.h>
 #include <rex/audio/flags.h>
 #include <rex/audio/xma/decoder.h>
 #include <rex/dbg.h>
@@ -27,6 +31,9 @@
 REXCVAR_DEFINE_INT32(
     audio_maxqframes, 8, "Audio",
     "Max buffered audio frames (range 4-64). Lower reduces latency but may cause stuttering.");
+REXCVAR_DEFINE_BOOL(audio_even_pace, true, "Audio",
+                    "Spread the game's sound mixing out evenly when the sound output takes a lot at once (off: a buzz "
+                    "or slow, choppy sound on some outputs)");
 
 // As with normal Microsoft, there are like twelve different ways to access
 // the audio APIs. Early games use XMA*() methods almost exclusively to touch
@@ -109,6 +116,17 @@ void AudioSystem::WorkerThreadMain() {
   // Initialize driver and ringbuffer.
   Initialize();
 
+  // How long the guest's mixer takes for one block of sound (256 samples at 48 kHz, 5.33 ms of playing time). The
+  // endpoint's gaps alone (sdl_audio_driver.cpp) don't show a mixer that is only just fast enough, which stutters as
+  // soon as something else needs the CPU (Core of Light #275, x86 translated on an ARM handheld).
+  using MixClock = std::chrono::steady_clock;
+  constexpr double kBlockMs = 256.0 * 1000.0 / 48000.0;
+  double mix_ms_sum = 0, mix_ms_worst = 0;
+  uint32_t mix_blocks = 0, mix_slow = 0;
+  bool mix_logged = false;
+  MixClock::time_point mix_since = MixClock::now();
+  CallbackPace pace[kMaximumClientCount];
+
   // Main run loop.
   uint32_t diag_pump_count = 0;
   while (worker_running_) {
@@ -143,6 +161,16 @@ void AudioSystem::WorkerThreadMain() {
     if (result.first == rex::thread::WaitResult::kSuccess) {
       auto index = result.second;
 
+      // Before the client is looked up: it may be gone after the nap.
+      if (REXCVAR_GET(audio_even_pace)) {
+        for (;;) {
+          const auto wait = pace[index].WaitFor(CallbackPace::Clock::now());
+          if (wait <= CallbackPace::Clock::duration::zero() || !worker_running_) break;
+          thread::Nap(std::chrono::ceil<std::chrono::microseconds>(wait));
+        }
+        pace[index].Called(CallbackPace::Clock::now());
+      }
+
       auto global_lock = global_critical_region_.Acquire();
       uint32_t client_callback = clients_[index].callback;
       uint32_t client_callback_arg = clients_[index].wrapped_callback_arg;
@@ -155,8 +183,28 @@ void AudioSystem::WorkerThreadMain() {
         }
         SCOPE_profile_cpu_i("apu", "rex::audio::AudioSystem->client_callback");
         uint64_t args[] = {client_callback_arg};
+        const MixClock::time_point mix_start = MixClock::now();
         function_dispatcher_->Execute(worker_thread_->thread_state(), client_callback, args,
                                       rex::countof(args));
+        const MixClock::time_point mix_end = MixClock::now();
+        const double mix_ms = std::chrono::duration<double, std::milli>(mix_end - mix_start).count();
+        mix_ms_sum += mix_ms;
+        mix_ms_worst = std::max(mix_ms_worst, mix_ms);
+        ++mix_blocks;
+        if (mix_ms > kBlockMs) ++mix_slow;
+        if (mix_end - mix_since >= std::chrono::minutes(1)) {
+          // The first minute always, as the normal value to compare with; after it only a minute in which more than
+          // 1 % of the blocks took longer than they play.
+          if (!mix_logged || mix_slow * 100 > mix_blocks) {
+            mix_logged = true;
+            REXAPU_INFO("audio: the game's mixer took {:.2f} ms per block of {:.2f} ms on average in the last minute, "
+                        "{:.1f} ms at worst, {} of {} blocks took longer than they play",
+                        mix_ms_sum / mix_blocks, kBlockMs, mix_ms_worst, mix_slow, mix_blocks);
+          }
+          mix_ms_sum = mix_ms_worst = 0;
+          mix_blocks = mix_slow = 0;
+          mix_since = mix_end;
+        }
         if (diag_pump_count < 10) {
           REXAPU_DEBUG("AudioWorker: callback returned for client {}", index);
         }

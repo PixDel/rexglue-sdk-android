@@ -13,6 +13,7 @@
 #include <cstring>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include <rex/assert.h>
@@ -37,6 +38,14 @@ REXCVAR_DEFINE_BOOL(vulkan_require_vertex_pipeline_stores_and_atomics, true, "UI
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 // Apple Silicon / MoltenVK does not expose geometryShader or fillModeNonSolid;
 // default both to false on macOS so the device can still be selected.
+// AMD's RDNA performance guide: a dynamic buffer takes 2 of the 13 fast words of a pipeline layout, 4 with robust access.
+// The native renderer's 5 dynamic constant buffers and 4 sets are 24 with it and 14 without. Off is for measurements: an
+// access outside a buffer then is undefined, up to a lost device.
+REXCVAR_DEFINE_BOOL(vulkan_robust_buffer_access, true, "UI/Vulkan",
+                    "Let the driver check every buffer access of a shader against the buffer's size (false: for "
+                    "measurements only)")
+    .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+
 REXCVAR_DEFINE_BOOL(vulkan_require_geometry_shader, !REX_PLATFORM_MAC, "UI/Vulkan",
                     "Require geometryShader support for Vulkan GPU emulation (disable to allow "
                     "fallback primitive emulation paths)")
@@ -657,7 +666,10 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
   }
 
   if (with_gpu_emulation) {
-    XE_UI_VULKAN_FEATURE(robustBufferAccess)
+    if (REXCVAR_GET(vulkan_robust_buffer_access)) {
+      XE_UI_VULKAN_FEATURE(robustBufferAccess)
+    }
+    XE_UI_VULKAN_FEATURE(shaderStorageImageExtendedFormats)
     XE_UI_VULKAN_FEATURE(fullDrawIndexUint32)
     XE_UI_VULKAN_FEATURE(independentBlend)
     XE_UI_VULKAN_FEATURE(geometryShader)
@@ -710,6 +722,7 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     if (with_gpu_emulation) {
       XE_UI_VULKAN_FEATURE_2(features_1_3, shaderDemoteToHelperInvocation);
       XE_UI_VULKAN_FEATURE_2(features_1_3, dynamicRendering);
+      XE_UI_VULKAN_FEATURE_2(features_1_3, pipelineCreationCacheControl);
     }
   } else {
     if (ext_1_3_KHR_dynamic_rendering) {
@@ -778,6 +791,43 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
     if (with_gpu_emulation) {
       XE_UI_VULKAN_FEATURE_2(features_EXT_robustness2, nullDescriptor)
     }
+  }
+
+  // The list above names what is there; what the renderer would use and this device lacks is the fact a problem report
+  // needs, in one line (features an extension brings count as missing without it).
+  if (with_gpu_emulation) {
+    const auto& p = device->properties_;
+    const std::pair<const char*, bool> wanted[] = {
+        {"geometryShader", p.geometryShader},
+        {"tessellationShader", p.tessellationShader},
+        {"sampleRateShading", p.sampleRateShading},
+        {"depthClamp", p.depthClamp},
+        {"fillModeNonSolid", p.fillModeNonSolid},
+        {"samplerAnisotropy", p.samplerAnisotropy},
+        {"independentBlend", p.independentBlend},
+        {"fullDrawIndexUint32", p.fullDrawIndexUint32},
+        {"vertexPipelineStoresAndAtomics", p.vertexPipelineStoresAndAtomics},
+        {"fragmentStoresAndAtomics", p.fragmentStoresAndAtomics},
+        {"shaderClipDistance", p.shaderClipDistance},
+        {"shaderCullDistance", p.shaderCullDistance},
+        {"sparseBinding", p.sparseBinding},
+        {"sparseResidencyBuffer", p.sparseResidencyBuffer},
+        {"samplerMirrorClampToEdge", p.samplerMirrorClampToEdge},
+        {"shaderDemoteToHelperInvocation", p.shaderDemoteToHelperInvocation},
+        {"dynamicRendering", p.dynamicRendering},
+        {"pipelineCreationCacheControl", p.pipelineCreationCacheControl},
+        {"imageViewFormatReinterpretation", p.imageViewFormatReinterpretation},
+        {"imageViewFormatSwizzle", p.imageViewFormatSwizzle},
+        {"fragmentShaderSampleInterlock", p.fragmentShaderSampleInterlock},
+        {"nonSeamlessCubeMap", p.nonSeamlessCubeMap},
+        {"customBorderColors", p.customBorderColors},
+        {"nullDescriptor", p.nullDescriptor},
+    };
+    std::string missing;
+    for (const auto& [name, there] : wanted) {
+      if (!there) missing += (missing.empty() ? "" : ", ") + std::string(name);
+    }
+    REXLOG_INFO("Vulkan features missing: {}", missing.empty() ? "none" : missing);
   }
 
 #undef XE_UI_VULKAN_LIMIT

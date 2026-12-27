@@ -13,6 +13,7 @@
 #include <climits>
 #include <cmath>
 #include <memory>
+#include <optional>
 #include <sstream>
 #include <utility>
 
@@ -20,6 +21,8 @@
 #include <fmt/format.h>
 
 #include <rex/assert.h>
+#include <rex/cvar.h>
+#include <rex/graphics/flags.h>
 #include <rex/graphics/pipeline/shader/spirv_translator.h>
 #include <rex/math.h>
 
@@ -27,6 +30,8 @@ REXCVAR_DEFINE_BOOL(spirv_texture_fetch_explicit_lod, false, "GPU/Vulkan",
                     "Debug: sample textures at the explicit LOD (mip 0 + bias) instead of from "
                     "derivatives")
     .lifecycle(rex::cvar::Lifecycle::kRequiresRestart);
+REXCVAR_DECLARE(bool, texture_implicit_gradients);
+REXCVAR_DECLARE(bool, texture_plain_formats_first);
 
 namespace rex::graphics {
 
@@ -830,6 +835,24 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
           break;
       }
     }
+    // Point-sampled 2D fetches in pixel shaders with normalized coordinates from a
+    // resolution-scaled texture that is magnified beyond the scale snap to its guest texels
+    // (below), which needs the size. Only with the offsets in guest texels
+    // (draw_resolution_scaled_texture_offsets off), as the console's are. The conditions are the
+    // DXBC translator's.
+    const bool may_snap_to_guest_texels =
+        !REXCVAR_GET(draw_resolution_scaled_texture_offsets) && is_pixel_shader() &&
+        instr.opcode == ucode::FetchOpcode::kTextureFetch &&
+        !instr.attributes.unnormalized_coordinates &&
+        instr.dimension == xenos::FetchOpDimension::k2D &&
+        instr.attributes.mag_filter != xenos::TextureFilter::kLinear &&
+        (draw_resolution_scale_x_ > 1 || draw_resolution_scale_y_ > 1);
+    // A shader listed in draw_resolution_guest_grid_shaders snaps at any size, its reads at the
+    // target's own resolution too.
+    const bool snap_at_any_size = may_snap_to_guest_texels && IsGuestGridShader();
+    if (may_snap_to_guest_texels) {
+      size_needed_components |= 0b0011;
+    }
     if (instr.dimension == xenos::FetchOpDimension::k3DOrStacked && size_needed_components) {
       // Stacked and 3D textures have different size packing - need to get
       // whether the texture is 3D unconditionally.
@@ -990,11 +1013,12 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
     // draw is not scaled, which reverts nothing).
     uint32_t revert_resolution_scale_axes =
         dynamic_resolution_scale_ ? 0b011
-                                  : uint32_t(shader_resolution_scale_x_ > 1.0f) |
-                                        (uint32_t(shader_resolution_scale_y_ > 1.0f) << 1);
+        : REXCVAR_GET(draw_resolution_scaled_texture_offsets)
+            ? uint32_t(shader_resolution_scale_x_ > 1.0f) | (uint32_t(shader_resolution_scale_y_ > 1.0f) << 1)
+            : 0;
     spv::Id const_texture_resolution_scale[] = {spv::NoResult, spv::NoResult};
     spv::Id const_texture_resolution_scale_reciprocal[] = {spv::NoResult, spv::NoResult};
-    if (revert_resolution_scale_axes) {
+    if (revert_resolution_scale_axes || may_snap_to_guest_texels) {
       id_vector_temp_.clear();
       id_vector_temp_.push_back(builder_->makeIntConstant(kSystemConstantTexturesResolutionScaled));
       spv::Id textures_resolution_scaled = builder_->createLoad(
@@ -1121,6 +1145,64 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
             coordinate_ref = builder_->createNoContractionBinOp(
                 spv::OpFAdd, type_float_, coordinate_ref, component_offset_normalized);
           }
+        }
+      }
+      if (may_snap_to_guest_texels) {
+        // The guest texel's own host texel, as the console would point-sample it, when a
+        // point-sampled resolution-scaled texture is magnified beyond the resolution scale, or in a
+        // shader stepping a buffer from its neighbours: see the DXBC translator for the cases
+        // (SuperChargers' shadow mask, Swap Force's water ripples).
+        spv::Id snap = texture_resolution_scaled;
+        if (!snap_at_any_size) {
+          // Guest texels per host pixel across the screen: 1 / scale for a read at the target's
+          // own resolution, half that for a half-resolution buffer.
+          builder_->addCapability(spv::CapabilityDerivativeControl);
+          spv::Id texels_per_pixel = builder_->createNoContractionBinOp(
+              spv::OpFMul, type_float_,
+              builder_->createUnaryOp(spv::OpDPdxCoarse, type_float_, coordinates[0]), size[0]);
+          snap = builder_->createBinOp(
+              spv::OpLogicalAnd, type_bool_, snap,
+              builder_->createBinOp(
+                  spv::OpFOrdLessThan, type_bool_,
+                  builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_,
+                                                   GLSLstd450FAbs, texels_per_pixel),
+                  builder_->makeFloatConstant(0.75f / float(draw_resolution_scale_x_))));
+        }
+        if (instr.attributes.mag_filter == xenos::TextureFilter::kUseFetchConst) {
+          // The fetch constant's magnification filter (word 3 bits 19:20), point is 0.
+          id_vector_temp_.clear();
+          id_vector_temp_.push_back(const_int_0_);
+          id_vector_temp_.push_back(
+              builder_->makeIntConstant(int((fetch_constant_word_0_index + 3) >> 2)));
+          id_vector_temp_.push_back(
+              builder_->makeIntConstant(int((fetch_constant_word_0_index + 3) & 3)));
+          spv::Id fetch_constant_word_3 = builder_->createLoad(
+              builder_->createAccessChain(spv::StorageClassUniform, uniform_fetch_constants_,
+                                          id_vector_temp_),
+              spv::NoPrecision);
+          snap = builder_->createBinOp(
+              spv::OpLogicalAnd, type_bool_, snap,
+              builder_->createBinOp(
+                  spv::OpIEqual, type_bool_,
+                  builder_->createTriOp(spv::OpBitFieldUExtract, type_uint_, fetch_constant_word_3,
+                                        builder_->makeUintConstant(19),
+                                        builder_->makeUintConstant(2)),
+                  const_uint_0_));
+        }
+        const uint32_t snap_scales[] = {draw_resolution_scale_x_, draw_resolution_scale_y_};
+        for (uint32_t i = 0; i < 2; ++i) {
+          spv::Id snapped = builder_->createNoContractionBinOp(spv::OpFMul, type_float_,
+                                                               coordinates[i], size[i]);
+          snapped = builder_->createUnaryBuiltinCall(type_float_, ext_inst_glsl_std_450_,
+                                                     GLSLstd450Floor, snapped);
+          // Past the guest texel's centre by a quarter host texel, so one host texel is picked.
+          snapped = builder_->createNoContractionBinOp(
+              spv::OpFAdd, type_float_, snapped,
+              builder_->makeFloatConstant(0.5f + 0.25f / float(snap_scales[i])));
+          snapped =
+              builder_->createNoContractionBinOp(spv::OpFDiv, type_float_, snapped, size[i]);
+          coordinates[i] =
+              builder_->createTriOp(spv::OpSelect, type_float_, snap, snapped, coordinates[i]);
         }
       }
       if (instr.dimension == xenos::FetchOpDimension::k3DOrStacked) {
@@ -1483,7 +1565,12 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         // k2D.
         // 3D vectors for k3DOrStacked, kCube.
         spv::Id gradients_h = spv::NoResult, gradients_v = spv::NoResult;
-        if (use_computed_lod) {
+        // As in dxbc_translator_fetch.cpp: not for a cube map's or a stack's coordinates, and not for derivatives the
+        // guest's shader made.
+        const bool implicit_gradients = use_computed_lod && !instr.attributes.use_register_gradients &&
+                                        is_pixel_shader() && instr.dimension == xenos::FetchOpDimension::k2D &&
+                                        REXCVAR_GET(texture_implicit_gradients);
+        if (use_computed_lod && !implicit_gradients) {
           // TODO(Triang3l): Gradient exponent adjustment is currently not done
           // in getCompTexLOD, so not doing it here too for now. Apply the
           // gradient exponent biases from the word 4 of the fetch constant in
@@ -1643,10 +1730,13 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         }
 
         // Sample the texture.
-        spv::ImageOperandsMask image_operands_mask =
-            use_computed_lod ? spv::ImageOperandsGradMask : spv::ImageOperandsLodMask;
+        spv::ImageOperandsMask image_operands_mask = implicit_gradients ? spv::ImageOperandsBiasMask
+                                                     : use_computed_lod ? spv::ImageOperandsGradMask
+                                                                        : spv::ImageOperandsLodMask;
         spv::Id sample_result_unsigned, sample_result_signed;
-        if (!use_computed_lod) {
+        if (implicit_gradients) {
+          texture_parameters.bias = lod;
+        } else if (!use_computed_lod) {
           texture_parameters.lod = lod;
         }
         if (instr.dimension == xenos::FetchOpDimension::k3DOrStacked) {
@@ -1866,7 +1956,7 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
           sample_result_signed =
               if_data_is_3d.createMergePhi(sample_result_signed_3d, sample_result_signed_stacked);
         } else {
-          if (use_computed_lod) {
+          if (use_computed_lod && !implicit_gradients) {
             texture_parameters.gradX = gradients_h;
             texture_parameters.gradY = gradients_v;
           }
@@ -1968,6 +2058,29 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
         // to gamma-correct.
         spv::Id const_float_2 = builder_->makeFloatConstant(2.0f);
         spv::Id const_float_minus_1 = builder_->makeFloatConstant(-1.0f);
+        // As in dxbc_translator_fetch.cpp: one check for all of them first. With the swizzle in the image view the switch
+        // also picks the signed sample, so any sign but 0 needs it; otherwise only biased and gamma (the upper bit).
+        std::optional<SpirvBuilder::IfBuilder> if_any_sign;
+        spv::Id result_plain[4] = {};
+        if (REXCVAR_GET(texture_plain_formats_first) && used_result_nonzero_components) {
+          uint32_t sign_bits = 0;
+          for (uint32_t i = 0; i < 4; ++i) {
+            if (!(used_result_nonzero_components & (UINT32_C(1) << i))) {
+              continue;
+            }
+            sign_bits |= uint32_t(features_.image_view_format_swizzle ? 0b11 : 0b10)
+                         << (swizzled_signs_word_offset + i * 2);
+            result_plain[i] = features_.image_view_format_swizzle
+                                  ? builder_->createCompositeExtract(sample_result_unsigned, type_float_, i)
+                                  : result[i];
+          }
+          spv::Id any_sign = builder_->createBinOp(
+              spv::OpINotEqual, type_bool_,
+              builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, swizzled_signs_word,
+                                    builder_->makeUintConstant(sign_bits)),
+              const_uint_0_);
+          if_any_sign.emplace(any_sign, spv::SelectionControlDontFlattenMask, *builder_);
+        }
         {
           uint32_t result_remaining_components = used_result_nonzero_components;
           uint32_t result_component_index;
@@ -2054,6 +2167,14 @@ void SpirvShaderTranslator::ProcessTextureFetchInstruction(
               sign_phi_op->addIdOperand(block_sign_head.getId());
               result[result_component_index] = sign_phi_op->getResultId();
               builder_->getBuildPoint()->addInstruction(std::move(sign_phi_op));
+            }
+          }
+        }
+        if (if_any_sign) {
+          if_any_sign->makeEndIf();
+          for (uint32_t i = 0; i < 4; ++i) {
+            if (used_result_nonzero_components & (UINT32_C(1) << i)) {
+              result[i] = if_any_sign->createMergePhi(result[i], result_plain[i]);
             }
           }
         }

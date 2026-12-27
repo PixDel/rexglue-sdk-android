@@ -41,6 +41,12 @@
 #include <rex/system/xtypes.h>
 #include <rex/thread/atomic.h>
 #include <rex/thread/mutex.h>
+#include <rex/cvar.h>
+#include <rex/thread.h>
+
+REXCVAR_DEFINE_BOOL(guest_yield_backoff, true, "Kernel",
+                    "A guest thread that keeps calling NtYieldExecution for more than a millisecond naps 0.2 ms per "
+                    "call instead of spinning a host core (Core of Light #136); false: always yield at once");
 
 namespace rex::kernel::xboxkrnl {
 using namespace rex::system;
@@ -392,24 +398,15 @@ u32 KeDelayExecutionThread_entry(u32 processor_mode, u32 alertable, mapped_u64 i
   return result;
 }
 
-// A guest's SwitchToThread / NtYieldExecution, often called in a loop while a job finishes (Spyro's Adventure's
-// "Game Master" thread: a third of its time in sched_yield on the Ayn Thor, on a big core the renderer needs,
-// 2026-11-30). yield_sleep_us > 0 sleeps that long instead of a bare yield, which on a phone gives the core away
-// for real (sched_yield returns at once when nothing else waits on that core).
-// Android: 100 us by default (the Thor, SSA with the native renderer: the same frame rate, 1 % lows 46.6-49 against
-// 44-48, the Game Master thread's CPU time down by two thirds).
-#if REX_PLATFORM_ANDROID
-REXCVAR_DEFINE_INT32(yield_sleep_us, 100, "Kernel",
-#else
-REXCVAR_DEFINE_INT32(yield_sleep_us, 0, "Kernel",
-#endif
-                     "NtYieldExecution sleeps this many microseconds instead of yielding (0: yields)")
-    .range(0, 1000)
-    .lifecycle(rex::cvar::Lifecycle::kHotReload);
-
+// A guest thread that waits by calling NtYieldExecution in a loop (Spyro's Adventure's game thread polls for its next
+// frame's resources this way: sub_826360F8 -> sub_82635A80, three tries and one yield per round). On the Xbox 360 a
+// spinning hardware thread cost nothing; here SwitchToThread returns at once when no other thread is ready, so such a
+// wait ran a host core at full speed: 235 of 400 stack samples of SSA's Game Master at a 60 FPS cap were this loop, the
+// thread at 94 % of a core (Core of Light #136, a Steam Deck's fan at 5300 rpm at 60 FPS; 2026-12-03).
+// rex::thread::BackoffYield keeps the first millisecond of a wait a plain yield and naps after that.
 u32 NtYieldExecution_entry() {
-  if (const int32_t us = REXCVAR_GET(yield_sleep_us); us > 0) {
-    std::this_thread::sleep_for(std::chrono::microseconds(us));
+  if (REXCVAR_GET(guest_yield_backoff)) {
+    rex::thread::BackoffYield();
   } else {
     rex::thread::MaybeYield();
   }

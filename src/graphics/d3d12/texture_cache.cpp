@@ -787,6 +787,7 @@ void D3D12TextureCache::BeginSubmission(uint64_t new_submission_index) {
 void D3D12TextureCache::BeginFrame() {
   TextureCache::BeginFrame();
   ReleaseRetiredReplacements();
+  RefreshPatchedTextures();
   ApplyReadyReplacements();
 
   std::memset(unsupported_format_features_used_, 0, sizeof(unsupported_format_features_used_));
@@ -3124,6 +3125,8 @@ bool D3D12TextureCache::DumpOrReplaceTexture(D3D12Texture& texture, uint64_t* pr
   if (patch_size && HasTexturePatch(hash)) {
     job.patch_source = std::move(linear);
     job.hash = hash;
+    job.patched = true;
+    job.generation = patch_generation_;
   } else {
     if (replace_dir.empty() || family == kFamily8888) return false;
     const auto& index = ReplacementIndex();
@@ -3259,6 +3262,8 @@ bool D3D12TextureCache::MakeReplacement(const ReplacementJob& job, ReplacementRe
   out.upload->Unmap(0, nullptr);
   out.key = job.key;
   out.hash = job.hash;
+  out.patched = job.patched;
+  out.generation = job.generation;
   out.name = job.name;
   out.guest_width = job.width;
   out.guest_height = job.height;
@@ -3334,6 +3339,36 @@ void D3D12TextureCache::ReplacementWorker() {
   }
 }
 
+// RefreshTexturePatches: every texture a patch was looked for (its checked hash has one) drops its
+// replacement and loads again, so the patch runs once more with what it draws now; a texture whose
+// patch gave nothing before is looked at again too. The replacement's resources are retired like
+// those of a texture the guest wrote other data into (frames under way may still read them); a
+// patch still being drawn for the old request is dropped when it comes (ApplyReadyReplacements
+// compares its generation). Both levels load again: the fresh resource RevertReplacement makes is empty.
+void D3D12TextureCache::RefreshPatchedTextures() {
+  const uint32_t generation = TexturePatchGeneration();
+  if (generation == patch_generation_) return;
+  patch_generation_ = generation;
+  const uint64_t submission = command_processor_.GetCurrentSubmission();
+  size_t count = 0;
+  ForEachTexture([&](Texture& found) {
+    D3D12Texture& texture = static_cast<D3D12Texture&>(found);
+    if (!texture.checked_hash_valid || !RefreshesTexturePatch(texture.checked_hash)) return;
+    if (texture.replaced_mip_levels()) {
+      std::vector<Microsoft::WRL::ComPtr<ID3D12Resource>> retired;
+      if (!texture.RevertReplacement(retired)) return;  // keeps the old picture rather than none
+      for (auto& resource : retired) retired_replacements_.emplace_back(submission, std::move(resource));
+    }
+    texture.files_checked = false;
+    texture.checked_hash_valid = false;
+    MarkTextureOutdated(texture);
+    ++count;
+  });
+  // The bindings hold descriptors of the old resources.
+  if (count) ResetTextureBindings();
+  REXGPU_INFO("Texture patches: {} texture(s) load again for their patches", count);
+}
+
 void D3D12TextureCache::ApplyReadyReplacements() {
   if (!replacement_results_ready_.load(std::memory_order_relaxed)) return;
   std::vector<ReplacementResult> ready;
@@ -3351,6 +3386,9 @@ void D3D12TextureCache::ApplyReadyReplacements() {
     if (texture.replaced_mip_levels()) continue;
     // The guest may have put other data into the texture since the file was queued.
     if (!texture.checked_hash_valid || texture.checked_hash != result.hash) continue;
+    // A patch drawn before a RefreshTexturePatches: its texture was queued again since, for the
+    // same guest data (same hash), and this older picture would win.
+    if (result.patched && result.generation != patch_generation_ && RefreshesTexturePatch(result.hash)) continue;
     ApplyReplacement(texture, result, true);
     applied = true;
   }

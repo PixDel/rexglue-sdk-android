@@ -29,7 +29,8 @@ REXCVAR_DEFINE_BOOL(dxbc_switch, true, "GPU/Shader", "Use switch statements in D
 REXCVAR_DEFINE_BOOL(dxbc_source_map, false, "GPU/Shader", "Generate source maps for DXBC");
 
 // (defined in graphics/flags.cpp: the SPIR-V translator reads it too)
-REXCVAR_DECLARE(bool, draw_resolution_scaled_pixel_position_centered);
+
+REXCVAR_DECLARE(int32_t, shader_cache_salt);  // flags.cpp
 
 namespace rex::graphics {
 using namespace ucode;
@@ -667,7 +668,9 @@ void DxbcShaderTranslator::StartPixelShader() {
       // Revert resolution scale - after truncating, so if the pixel position
       // is passed to tfetch (assuming the game doesn't round it by itself),
       // it will be sampled with higher resolution too.
-      if (REXCVAR_GET(draw_resolution_scaled_pixel_position_centered)) {
+      // Per shader (PixelPositionCentered): draw_resolution_scaled_pixel_position_corner_shaders keeps
+      // the corner for passes that floor the position into a table index (Core of Light #205).
+      if (PixelPositionCentered()) {
         // Each host pixel's centre in guest pixels, (i + 0.5) / scale - 0.5, so the host pixels of a
         // guest pixel average to its position. Its corner, i / scale, lay a quarter guest pixel
         // right of and below the centre at scale 2 (a third at 3): a pass that turns the position
@@ -924,6 +927,12 @@ void DxbcShaderTranslator::StartTranslation() {
   // If not translating anything, don't start the main loop.
   if (is_depth_only_pixel_shader_) {
     return;
+  }
+
+  if (const int32_t salt = REXCVAR_GET(shader_cache_salt)) {
+    // Overwritten at once, pc starts at 0.
+    a_.OpMov(dxbc::Dest::R(system_temp_ps_pc_p0_a0_, 0b0010), dxbc::Src::LU(uint32_t(salt)));
+    a_.OpMov(dxbc::Dest::R(system_temp_ps_pc_p0_a0_, 0b0010), dxbc::Src::LU(0));
   }
 
   // Start the main loop (for jumping to labels by setting pc and continuing).

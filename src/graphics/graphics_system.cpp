@@ -13,10 +13,12 @@
 
 #include <algorithm>
 #include <cctype>
+#include <chrono>
 #include <cstdint>
 #include <functional>
 #include <memory>
 #include <mutex>
+#include <thread>
 #include <utility>
 
 #include <rex/cvar.h>
@@ -25,6 +27,7 @@
 #include <rex/kernel/xboxkrnl/video.h>
 #include <rex/logging.h>
 #include <rex/stream.h>
+#include <rex/system/gpu_start_guard.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xthread.h>
 #include <rex/ui/graphics_provider.h>
@@ -137,6 +140,7 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
   command_processor_ = CreateCommandProcessor();
   if (!command_processor_->Initialize()) {
     REXGPU_ERROR("Unable to initialize command processor");
+    system::NoteGpuFailed("its command processor could not be started");
     return X_STATUS_UNSUCCESSFUL;
   }
   command_processor_->SetDesiredSwapPostEffect(ParseSwapPostEffect(REXCVAR_GET(swap_post_effect)));
@@ -173,7 +177,10 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
         system::X_VIDEO_MODE video_mode;
         kernel::xboxkrnl::VdQueryVideoMode(&video_mode);
         const double video_mode_rate_hz = std::max(1.0, double(float(video_mode.refresh_rate)));
-        uint64_t guest_tick_frequency = chrono::Clock::guest_tick_frequency();
+        using HostClock = std::chrono::steady_clock;
+        constexpr auto kRateCheckInterval = std::chrono::milliseconds(20);
+        const uint64_t guest_tick_frequency = chrono::Clock::guest_tick_frequency();
+        const uint64_t host_tick_frequency = chrono::Clock::QueryHostTickFrequency();
         uint64_t last_frame_time = chrono::Clock::QueryGuestTickCount();
         while (vsync_worker_running_) {
           // If frame_rate_limit asks for more than the configured video_mode_refresh_rate, raise
@@ -194,12 +201,22 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
               std::max(refresh_rate_hz, std::min(REXCVAR_GET(guest_vblank_rate), 1000.0));
           const uint64_t interval_ticks =
               std::max(uint64_t(1), uint64_t(double(guest_tick_frequency) / refresh_rate_hz));
-          uint64_t current_time = chrono::Clock::QueryGuestTickCount();
+          const auto host_now = HostClock::now();
+          const uint64_t current_time = chrono::Clock::QueryGuestTickCount();
           while (current_time - last_frame_time >= interval_ticks) {
             MarkVblank();
             last_frame_time += interval_ticks;
           }
-          rex::thread::Sleep(std::chrono::milliseconds(1));
+          // Convert the time left on the guest clock to a host deadline. Retain the
+          // guest-tick phase after a late wake, and re-read live rate changes at least
+          // once per normal console frame.
+          const auto [guest_ticks, host_ticks] = chrono::Clock::guest_tick_ratio();
+          const uint64_t remaining_ticks = interval_ticks - (current_time - last_frame_time);
+          const auto remaining = std::chrono::duration<double>(
+              double(remaining_ticks) * double(host_ticks) /
+              (double(guest_ticks) * double(host_tick_frequency)));
+          const auto delay = std::min(remaining, std::chrono::duration<double>(kRateCheckInterval));
+          std::this_thread::sleep_until(host_now + std::chrono::ceil<HostClock::duration>(delay));
         }
         return 0;
       }));
@@ -212,15 +229,16 @@ X_STATUS GraphicsSystem::SetupGuestGpu(runtime::FunctionDispatcher* function_dis
 }
 
 void GraphicsSystem::Shutdown() {
-  if (command_processor_) {
-    command_processor_->Shutdown();
-    command_processor_.reset();
-  }
-
   if (vsync_worker_thread_) {
     vsync_worker_running_ = false;
     vsync_worker_thread_->Wait(0, 0, 0, nullptr);
     vsync_worker_thread_.reset();
+  }
+
+  // MarkVblank uses the command processor until the worker has exited.
+  if (command_processor_) {
+    command_processor_->Shutdown();
+    command_processor_.reset();
   }
 
   if (presenter_) {
@@ -250,6 +268,10 @@ void GraphicsSystem::OnHostGpuLossFromAnyThread([[maybe_unused]] bool is_respons
   if (host_gpu_loss_reported_.test_and_set(std::memory_order_relaxed)) {
     return;
   }
+  // In the log too (FatalError writes to stderr only): the driver was updated, restarted itself or gave up on a command.
+  // The launcher looks for this line.
+  REXLOG_ERROR("Graphics device lost");
+  system::NoteGpuFailed("the graphics device was lost");
   rex::FatalError("Graphics device lost (probably due to an internal error)");
 }
 
@@ -470,6 +492,12 @@ void GraphicsSystem::InitializeShaderStorage(const std::filesystem::path& cache_
     command_processor_->CallInThread([this, cache_root, title_id]() {
       command_processor_->InitializeShaderStorage(cache_root, title_id, false);
     });
+  }
+}
+
+void GraphicsSystem::FlushShaderStorage() {
+  if (command_processor_) {
+    command_processor_->FlushShaderStorage();
   }
 }
 

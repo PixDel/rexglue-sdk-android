@@ -8,8 +8,16 @@
  * @license     BSD 3-Clause License
  *              See LICENSE file in the project root for full license text.
  *
- * @remarks     One plugin exists today (rexgpu-xenos). The factory carries an
- *              ABI version so this can grow into a general plugin API later.
+ * @remarks     Two plugins exist: rexgpu-xenos (the default) and the
+ *              experimental rexgpu-native Vulkan renderer. The factory carries
+ *              an ABI version so this can grow into a general plugin API later.
+ *              Plugins are runtime-loaded from the executable's directory and
+ *              are never linked, so a host must stage the one it wants beside
+ *              itself. rexgpu-native is opt-in: stage it with
+ *              rexglue_configure_target(<target> GPU_PLUGINS native) and select
+ *              it with the gpu_plugin=native cvar. The installed SDK exports
+ *              rex::gpu-native when built with REXGLUE_BUILD_NATIVE_GPU, but nothing
+ *              stages it by default.
  */
 
 #pragma once
@@ -29,7 +37,7 @@
 namespace rex::system {
 
 // Bump on any change to GpuCreateInfo or to the IGraphicsSystem interface.
-inline constexpr uint32_t kGpuPluginAbiVersion = 5;
+inline constexpr uint32_t kGpuPluginAbiVersion = 6;
 
 inline constexpr const char* kGpuCreateSymbol = "rex_gpu_create";
 inline constexpr const char* kGpuAbiVersionSymbol = "rex_gpu_abi_version";
@@ -50,6 +58,8 @@ using GpuCreateFn = IGraphicsSystem* (*)(uint32_t abi_version, const GpuCreateIn
 // graphics system. Returns nullptr after logging a detailed error (missing
 // file, missing exports, ABI mismatch, or factory failure). The library
 // handle is retained for process lifetime; plugins are never unloaded.
+// Also nullptr for "native" when it failed in the last start or the PC has no
+// Vulkan (gpu_start_guard.h): the host then loads "xenos".
 std::unique_ptr<IGraphicsSystem> LoadGpuPlugin(std::string_view name,
                                                std::string_view backend = "any");
 

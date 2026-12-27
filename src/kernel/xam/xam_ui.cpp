@@ -52,7 +52,10 @@ using namespace rex::system;
 // We deliberately delay the XN_SYS_UI = false notification to give games time
 // to create a listener (if they're insane enough do this).
 
-extern std::atomic<int> xam_dialogs_shown_;
+// xam_input.cpp: they count the open dialogs (xam_dialogs_shown_); the game's input is held from a dialog's first
+// frame on and settled after it closes.
+void XamInputDialogOpened();
+void XamInputDialogClosed(bool shown);
 
 class XamDialog : public rex::ui::ImGuiDialog {
  public:
@@ -81,16 +84,23 @@ X_RESULT xeXamDispatchDialog(T* dialog, std::function<X_RESULT(T*)> close_callba
     REX_KERNEL_STATE()->BroadcastNotification(0x9, true);
   };
   auto run = [dialog, close_callback]() -> X_RESULT {
-    X_RESULT result;
+    X_RESULT result = X_ERROR_FUNCTION_FAILED;  // when there is nothing to show it on
     dialog->set_close_callback(
         [&dialog, &result, &close_callback]() { result = close_callback(dialog); });
     rex::thread::Fence fence;
     rex::ui::WindowedAppContext* app_context = REX_KERNEL_STATE()->emulator()->app_context();
-    if (app_context &&
-        app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); })) {
-      ++xam_dialogs_shown_;
-      fence.Wait();
-      --xam_dialogs_shown_;
+    if (app_context) {
+      // Counted (xam_dialogs_shown_), and the game's input held, before the UI thread shows it: from the dialog's
+      // first frame on (xam_input.cpp, HideInputDuringDialog).
+      XamInputDialogOpened();
+      const bool shown =
+          app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); });
+      if (shown) {
+        fence.Wait();
+      } else {
+        delete dialog;
+      }
+      XamInputDialogClosed(shown);
     } else {
       delete dialog;
     }
@@ -123,16 +133,22 @@ X_RESULT xeXamDispatchDialogEx(T* dialog,
   };
   auto run = [dialog, close_callback](uint32_t& extended_error, uint32_t& length) -> X_RESULT {
     rex::ui::WindowedAppContext* app_context = REX_KERNEL_STATE()->emulator()->app_context();
-    X_RESULT result;
+    X_RESULT result = X_ERROR_FUNCTION_FAILED;  // when there is nothing to show it on
     dialog->set_close_callback([&dialog, &result, &extended_error, &length, &close_callback]() {
       result = close_callback(dialog, extended_error, length);
     });
     rex::thread::Fence fence;
-    if (app_context &&
-        app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); })) {
-      ++xam_dialogs_shown_;
-      fence.Wait();
-      --xam_dialogs_shown_;
+    if (app_context) {
+      // Counted, and the game's input held, before the UI thread shows it (see xeXamDispatchDialog).
+      XamInputDialogOpened();
+      const bool shown =
+          app_context->CallInUIThreadSynchronous([&dialog, &fence]() { dialog->Then(&fence); });
+      if (shown) {
+        fence.Wait();
+      } else {
+        delete dialog;
+      }
+      XamInputDialogClosed(shown);
     } else {
       delete dialog;
     }
@@ -146,7 +162,7 @@ X_RESULT xeXamDispatchDialogEx(T* dialog,
   };
   if (!overlapped) {
     pre();
-    uint32_t extended_error, length;
+    uint32_t extended_error = 0, length = 0;
     auto result = run(extended_error, length);
     post();
     // TODO(gibbed): do something with extended_error/length?
@@ -193,7 +209,7 @@ X_RESULT xeXamDispatchHeadlessEx(std::function<X_RESULT(uint32_t&, uint32_t&)> r
   };
   if (!overlapped) {
     pre();
-    uint32_t extended_error, length;
+    uint32_t extended_error = 0, length = 0;
     auto result = run_callback(extended_error, length);
     post();
     // TODO(gibbed): do something with extended_error/length?
@@ -507,6 +523,9 @@ u32 XamShowDeviceSelectorUI_entry(u32 user_index, u32 content_type, u32 content_
                 uint32_t(user_index), uint32_t(content_type), uint32_t(content_flags),
                 uint64_t(total_requested), device_id_ptr.guest_address(),
                 overlapped.guest_address());
+  // A game asks this before its first save: in a log without a save it tells "never got that far" from "the save
+  // failed" (tsapZ/SkylandersCoreOfLight#262).
+  REXKRNL_INFO("Storage: the game asks where to save, for controller {}", uint32_t(user_index) + 1);
   return xeXamDispatchHeadless(
       [device_id_ptr]() -> X_RESULT {
         // NOTE: 0x00000001 is our dummy device ID from xam_content.cc

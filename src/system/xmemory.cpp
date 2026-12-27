@@ -10,6 +10,7 @@
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <utility>
 
@@ -907,6 +908,14 @@ bool Memory::HasAnyFunctionTable() const {
   return !function_tables_.empty();
 }
 
+// The raw physical view: the kGuestPhysical heap at base 0 that the alias heaps (A0000000, C0000000, E0000000)
+// forward to. Only host code reads and writes it, so its host pages stay read-write whatever protection an alias
+// sets (upstream rexglue-sdk 5b8e119e, #613: an alias page made read-only also made host writes through the
+// physical view fault).
+static bool IsRawPhysicalView(const BaseHeap& heap) {
+  return heap.heap_type() == memory::HeapType::kGuestPhysical && heap.heap_base() == 0;
+}
+
 rex::memory::PageAccess ToPageAccess(uint32_t protect) {
   bool is_writable =
       (protect & memory::kMemoryProtectWrite) || (protect & memory::kMemoryProtectWriteCombine);
@@ -954,7 +963,7 @@ std::unique_lock<std::recursive_mutex> BaseHeap::AcquireHostPageReconcileLock() 
 
 bool BaseHeap::SyncHostPageAccess(uint32_t start_page_number, uint32_t end_page_number) {
   const uint32_t host_page_size = memory_->system_page_size_;
-  if (page_size_ >= host_page_size) {
+  if (page_size_ >= host_page_size || IsRawPhysicalView(*this)) {
     return true;
   }
 
@@ -1243,7 +1252,9 @@ bool BaseHeap::Restore(stream::ByteStream* stream) {
       // TODO(DrChat): read compressed with snappy.
       rex::memory::Protect(addr, page_size_, memory::PageAccess::kReadWrite, nullptr);
       stream->Read(addr, page_size_);
-      rex::memory::Protect(addr, page_size_, page_access, nullptr);
+      // The raw physical view stays read-write (IsRawPhysicalView; review of 5b8e119e's port).
+      rex::memory::Protect(addr, page_size_,
+                           IsRawPhysicalView(*this) ? memory::PageAccess::kReadWrite : page_access, nullptr);
       continue;
     }
 
@@ -1385,9 +1396,10 @@ bool BaseHeap::AllocFixed(uint32_t base_address, uint32_t size, uint32_t alignme
     auto alloc_type = (allocation_type & memory::kMemoryAllocationCommit)
                           ? rex::memory::AllocationType::kCommit
                           : rex::memory::AllocationType::kReserve;
-    void* result =
-        rex::memory::AllocFixed(TranslateRelative(start_page_number << page_size_shift_),
-                                page_count << page_size_shift_, alloc_type, ToPageAccess(protect));
+    void* result = rex::memory::AllocFixed(
+        TranslateRelative(start_page_number << page_size_shift_), page_count << page_size_shift_,
+        alloc_type,
+        IsRawPhysicalView(*this) ? rex::memory::PageAccess::kReadWrite : ToPageAccess(protect));
     if (!result) {
       REXSYS_ERROR("BaseHeap::AllocFixed failed to alloc range from host");
       return false;
@@ -1548,9 +1560,10 @@ bool BaseHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint32_t 
     auto alloc_type = (allocation_type & memory::kMemoryAllocationCommit)
                           ? rex::memory::AllocationType::kCommit
                           : rex::memory::AllocationType::kReserve;
-    void* result =
-        rex::memory::AllocFixed(TranslateRelative(start_page_number << page_size_shift_),
-                                page_count << page_size_shift_, alloc_type, ToPageAccess(protect));
+    void* result = rex::memory::AllocFixed(
+        TranslateRelative(start_page_number << page_size_shift_), page_count << page_size_shift_,
+        alloc_type,
+        IsRawPhysicalView(*this) ? rex::memory::PageAccess::kReadWrite : ToPageAccess(protect));
     if (!result) {
       REXSYS_ERROR("BaseHeap::Alloc failed to alloc range from host");
       return false;
@@ -1658,7 +1671,7 @@ bool BaseHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
     // TODO(benvanik): figure out why games are using memory after releasing
     // it. It's possible this is some virtual/physical stuff where the GPU
     // still can access it.
-    if (REXCVAR_GET(protect_on_release)) {
+    if (REXCVAR_GET(protect_on_release) && !IsRawPhysicalView(*this)) {
       if (!rex::memory::Protect(TranslateRelative(base_page_number << page_size_shift_),
                                 base_page_entry.region_page_count << page_size_shift_,
                                 rex::memory::PageAccess::kNoAccess, nullptr)) {
@@ -1738,7 +1751,8 @@ bool BaseHeap::Protect(uint32_t address, uint32_t size, uint32_t protect, uint32
 
   // Change host protection directly when guest pages are at least as large as
   // host pages. Smaller guest pages are reconciled after the page table update.
-  if (page_size_ >= memory_->system_page_size_) {
+  // The raw physical view's host pages stay read-write (IsRawPhysicalView).
+  if (page_size_ >= memory_->system_page_size_ && !IsRawPhysicalView(*this)) {
     const uint32_t page_count = end_page_number - start_page_number + 1;
     memory::PageAccess old_protect_access;
     if (!rex::memory::Protect(TranslateRelative(start_page_number << page_size_shift_),
@@ -1927,6 +1941,34 @@ void PhysicalHeap::Initialize(memory::Memory* memory, uint8_t* membase, HeapType
   system_page_flags_.resize((system_page_count_ + 63) / 64);
 }
 
+void PhysicalHeap::InvalidateNewAllocation(uint32_t address, uint32_t size) {
+  // Release invalidates the range too, but the GPU is often still behind: a draw
+  // queued before the free asks for the memory after it, and the GPU caches then
+  // hold the old contents as valid. EnableAccessCallbacks can't watch a page
+  // that isn't allocated, so without this the new owner's writes were never
+  // noticed and the GPU kept the old bytes.
+  //
+  // The range is exact: only the host pages of the allocation itself, no
+  // widening, so GPU-written data next to it stays (where host pages are larger
+  // than guest pages, a page shared with a neighbor counts in, as in Release).
+  //
+  // First the usual way, which also clears watch flags left from before the
+  // free: a request between Release's invalidation and its page table change
+  // sets one, and EnableAccessCallbacks skips pages that have it, although the
+  // new allocation has made them writable.
+  if (TriggerCallbacks(global_critical_region_.Acquire(), address, size, true, true)) {
+    return;
+  }
+  // No watch in this heap says nothing about what the caches hold, so they are
+  // told directly. A request that comes after the page table change sets a watch
+  // as usual, so every order of the two threads is covered.
+  auto global_lock = global_critical_region_.Acquire();
+  uint32_t physical_address = GetPhysicalAddress(address);
+  for (auto invalidation_callback : memory_->physical_memory_invalidation_callbacks_) {
+    invalidation_callback->first(invalidation_callback->second, physical_address, size, true);
+  }
+}
+
 bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_type,
                          uint32_t protect, bool top_down, uint32_t* out_address) {
   *out_address = 0;
@@ -1942,7 +1984,7 @@ bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_
   // Global critical region before heap_mutex_ - see
   // AcquireHostPageReconcileLock for why the order matters.
   auto global_lock = AcquireHostPageReconcileLock();
-  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+  std::unique_lock<std::recursive_mutex> heap_lock(heap_mutex_);
 
   // Allocate from parent heap (gets our physical address in 0-512mb).
   uint32_t parent_heap_start = GetPhysicalAddress(heap_base_);
@@ -1962,6 +2004,14 @@ bool PhysicalHeap::Alloc(uint32_t size, uint32_t alignment, uint32_t allocation_
     // TODO(benvanik): don't leak parent memory.
     return false;
   }
+
+  // The callbacks need the global lock, which goes before heap_mutex_.
+  heap_lock.unlock();
+  if (global_lock.owns_lock()) {
+    global_lock.unlock();
+  }
+  InvalidateNewAllocation(address, size);
+
   *out_address = address;
   return true;
 }
@@ -2011,7 +2061,7 @@ bool PhysicalHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint3
   // Global critical region before heap_mutex_ - see
   // AcquireHostPageReconcileLock for why the order matters.
   auto global_lock = AcquireHostPageReconcileLock();
-  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+  std::unique_lock<std::recursive_mutex> heap_lock(heap_mutex_);
 
   // Allocate from parent heap (gets our physical address in 0-512mb).
   low_address = std::max(heap_base_, low_address);
@@ -2033,6 +2083,14 @@ bool PhysicalHeap::AllocRange(uint32_t low_address, uint32_t high_address, uint3
     // TODO(benvanik): don't leak parent memory.
     return false;
   }
+
+  // The callbacks need the global lock, which goes before heap_mutex_.
+  heap_lock.unlock();
+  if (global_lock.owns_lock()) {
+    global_lock.unlock();
+  }
+  InvalidateNewAllocation(address, size);
+
   *out_address = address;
   return true;
 }
@@ -2057,14 +2115,39 @@ bool PhysicalHeap::Decommit(uint32_t address, uint32_t size) {
   return BaseHeap::Decommit(address, size);
 }
 
+namespace heaprace {
+namespace {
+std::atomic<ReleaseWindowHook> release_window_hook{nullptr};
+std::atomic<void*> release_window_hook_context{nullptr};
+}  // namespace
+
+void SetReleaseWindowHook(ReleaseWindowHook hook, void* context) {
+  release_window_hook_context.store(context, std::memory_order_relaxed);
+  release_window_hook.store(hook, std::memory_order_release);
+}
+
+void CallReleaseWindowHook() {
+  ReleaseWindowHook hook = release_window_hook.load(std::memory_order_acquire);
+  if (hook) {
+    hook(release_window_hook_context.load(std::memory_order_relaxed));
+  }
+}
+}  // namespace heaprace
+
 bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
+  // A guest MmFreePhysicalMemory must be atomic against MmAllocatePhysicalMemoryEx
+  // on other threads. The parent (physical) release and this view's page-table
+  // release used to be two separately locked steps, with the invalidation
+  // callbacks in between. An Alloc in that window got the freed physical pages
+  // and pinned them in this view, and the late view release then wiped the new
+  // allocation. Alloc/AllocFixed/AllocRange hold heap_mutex_ across the parent
+  // alloc and the view pin, so hold it across both releases here too. The
+  // callbacks now run first, while the range is still allocated in both heaps
+  // (nobody can be handed these pages yet and the page table is still valid for
+  // the unprotect pass), and outside heap_mutex_ as before.
   auto global_lock = global_critical_region_.Acquire();
 
   uint32_t parent_base_address = GetPhysicalAddress(base_address);
-  if (!parent_heap_->Release(parent_base_address, out_region_size)) {
-    REXSYS_ERROR("PhysicalHeap::Release failed due to parent heap failure");
-    return false;
-  }
 
   // Must invalidate here because the range being released may be reused in
   // another mapping of physical memory - but callback flags are set in each
@@ -2074,10 +2157,30 @@ bool PhysicalHeap::Release(uint32_t base_address, uint32_t* out_region_size) {
   // state of the allocator as of February 24th, 2020). If memory is invalidated
   // in Alloc instead, Alloc won't be aware of callbacks enabled in other heaps,
   // thus callback handlers will keep considering this range valid forever.
+  // As before, no callbacks for a double/bogus free: only when the parent holds
+  // a region starting here (what parent_heap_->Release below checks).
+  HeapAllocationInfo parent_info;
   uint32_t region_size;
-  if (QuerySize(base_address, &region_size)) {
+  if (parent_heap_->QueryRegionInfo(parent_base_address, &parent_info) && parent_info.state &&
+      parent_info.allocation_base == (parent_base_address & ~(parent_heap_->page_size() - 1)) &&
+      QuerySize(base_address, &region_size) && region_size) {
     TriggerCallbacks(std::move(global_lock), base_address, region_size, true, true);
   }
+  // TriggerCallbacks drops the global lock it was given; drop it in the other
+  // case too, so the locks below are exactly PhysicalHeap::Alloc's.
+  if (global_lock.owns_lock()) {
+    global_lock.unlock();
+  }
+
+  // Same order as PhysicalHeap::Alloc: [reconcile] -> heap_mutex_ -> parent.
+  auto reconcile_lock = AcquireHostPageReconcileLock();
+  std::lock_guard<std::recursive_mutex> heap_lock(heap_mutex_);
+
+  if (!parent_heap_->Release(parent_base_address, out_region_size)) {
+    REXSYS_ERROR("PhysicalHeap::Release failed due to parent heap failure");
+    return false;
+  }
+  heaprace::CallReleaseWindowHook();
 
   return BaseHeap::Release(base_address, out_region_size);
 }

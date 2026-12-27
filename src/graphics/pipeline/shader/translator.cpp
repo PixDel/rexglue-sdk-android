@@ -11,7 +11,9 @@
 
 #include <algorithm>
 #include <cstdarg>
+#include <cstdlib>
 #include <cstring>
+#include <mutex>
 #include <set>
 #include <string>
 #include <utility>
@@ -21,6 +23,10 @@
 #include <rex/graphics/pipeline/shader/translator.h>
 #include <rex/logging.h>
 #include <rex/math.h>
+
+REXCVAR_DECLARE(bool, draw_resolution_scaled_pixel_position_centered);
+REXCVAR_DECLARE(std::string, draw_resolution_scaled_pixel_position_corner_shaders);
+REXCVAR_DECLARE(std::string, draw_resolution_guest_grid_shaders);
 
 namespace rex::graphics {
 
@@ -450,6 +456,9 @@ void Shader::GatherTextureFetchInformation(const TextureFetchInstruction& op,
   }
   binding.binding_index = -1;
   binding.fetch_constant = binding.fetch_instr.operands[1].storage_index;
+  for (uint32_t pair = binding.fetch_constant * 3; pair < binding.fetch_constant * 3 + 3; ++pair) {
+    constant_register_map_.fetch_pair_bitmap[pair >> 5] |= uint32_t(1) << (pair & 31);
+  }
 
   // Check and see if this fetch constant was previously used...
   for (auto& tex_binding : texture_bindings_) {
@@ -532,6 +541,8 @@ void Shader::GatherOperandInformation(const InstructionOperand& operand) {
     case InstructionStorageSource::kVertexFetchConstant:
       constant_register_map_.vertex_fetch_bitmap[operand.storage_index >> 5] |=
           uint32_t(1) << (operand.storage_index & 31);
+      constant_register_map_.fetch_pair_bitmap[operand.storage_index >> 5] |=
+          uint32_t(1) << (operand.storage_index & 31);
       break;
     default:
       break;
@@ -599,6 +610,67 @@ ShaderTranslator::~ShaderTranslator() = default;
 void ShaderTranslator::Reset() {
   errors_.clear();
   std::memset(&previous_vfetch_full_, 0, sizeof(previous_vfetch_full_));
+}
+
+bool ShaderTranslator::IsGuestGridShader() const {
+  const std::string list = REXCVAR_GET(draw_resolution_guest_grid_shaders);
+  const uint64_t ucode_hash = current_shader().ucode_data_hash();
+  size_t start = 0;
+  while (start < list.size()) {
+    size_t end = list.find_first_of(",; ", start);
+    if (end == std::string::npos) end = list.size();
+    if (end > start) {
+      const std::string item = list.substr(start, end - start);
+      char* item_end = nullptr;
+      const uint64_t hash = std::strtoull(item.c_str(), &item_end, 16);
+      if (item_end && *item_end == '\0' && hash == ucode_hash) return true;
+    }
+    start = end + 1;
+  }
+  return false;
+}
+
+bool ShaderTranslator::PixelPositionCentered() const {
+  if (!REXCVAR_GET(draw_resolution_scaled_pixel_position_centered)) {
+    return false;
+  }
+  const std::string list = REXCVAR_GET(draw_resolution_scaled_pixel_position_corner_shaders);
+  const uint64_t hash = current_shader().ucode_data_hash();
+  // Entries split at ',', ';' or ' ' as in draw_resolution_guest_grid_shaders; an entry counts only
+  // when it is a whole hex number of at most 16 digits (after an optional 0x), so a typo can't
+  // match another shader by overflowing or by stopping at a stray letter.
+  bool listed = false;
+  size_t start = 0;
+  while (!listed && start < list.size()) {
+    size_t end = list.find_first_of(",; ", start);
+    if (end == std::string::npos) {
+      end = list.size();
+    }
+    std::string item = list.substr(start, end - start);
+    if (item.size() > 2 && item[0] == '0' && (item[1] == 'x' || item[1] == 'X')) {
+      item.erase(0, 2);
+    }
+    if (!item.empty() && item.size() <= 16 &&
+        item.find_first_not_of("0123456789abcdefABCDEF") == std::string::npos) {
+      listed = std::strtoull(item.c_str(), nullptr, 16) == hash;
+    }
+    start = end + 1;
+  }
+  if (!listed) {
+    return true;
+  }
+  // Once per shader: each modification (and each backend) translates it again.
+  static std::mutex logged_mutex;
+  static std::set<uint64_t> logged;
+  {
+    std::lock_guard<std::mutex> lock(logged_mutex);
+    if (logged.insert(hash).second) {
+      REXGPU_INFO("Shader {:016X}: pixel position at host pixel corners "
+                  "(draw_resolution_scaled_pixel_position_corner_shaders)",
+                  hash);
+    }
+  }
+  return false;
 }
 
 bool ShaderTranslator::TranslateAnalyzedShader(Shader::Translation& translation) {

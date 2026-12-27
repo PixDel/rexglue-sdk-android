@@ -13,6 +13,7 @@
 #include <array>
 #include <atomic>
 #include <chrono>
+#include <cstdint>
 #include <cstring>
 
 #include <rex/audio/xma/context.h>
@@ -132,6 +133,35 @@ void ReportXmaStats() {
 
 using stream::BitStream;
 
+namespace {
+
+// A frame that runs over the end of the input needs the title's next buffer. If that comes too late,
+// the frame is dropped and the sound may end there, which nothing in the log showed
+// (TrapTeamRecomp #15). One of these per place, shared by all contexts: at most one line in five
+// seconds, however often a decode call gets there.
+struct LateRefillLog {
+  std::atomic<int64_t> next_ms{0};
+  std::atomic<uint32_t> skipped{0};
+  // Whether to log now; skipped_out is how many times weren't logged since the last line.
+  bool Next(uint32_t& skipped_out) {
+    const int64_t now_ms = std::chrono::duration_cast<std::chrono::milliseconds>(
+                               std::chrono::steady_clock::now().time_since_epoch())
+                               .count();
+    int64_t due_ms = next_ms.load(std::memory_order_relaxed);
+    if (now_ms < due_ms ||
+        !next_ms.compare_exchange_strong(due_ms, now_ms + 5000, std::memory_order_relaxed)) {
+      skipped.fetch_add(1, std::memory_order_relaxed);
+      return false;
+    }
+    skipped_out = skipped.exchange(0, std::memory_order_relaxed);
+    return true;
+  }
+};
+LateRefillLog split_header_log;
+LateRefillLog split_frame_log;
+
+}  // namespace
+
 const uint32_t XmaContext::kBitsPerPacketHeader;
 const uint32_t XmaContext::kOutputMaxSizeBytes;
 
@@ -245,9 +275,10 @@ bool XmaContext::Work() {
     return true;
   }
 
+  bool wrote_any = false;
   while (remaining_subframe_blocks_in_output_buffer_ >= minimum_subframe_decode_count) {
     Decode(&data);
-    Consume(&output_rb, &data);
+    wrote_any |= Consume(&output_rb, &data);
 
     if (!data.IsAnyInputBufferValid() || data.error_status == 4) {
       break;
@@ -256,7 +287,10 @@ bool XmaContext::Work() {
 
   data.output_buffer_write_offset = output_rb.write_offset() / kOutputBytesPerBlock;
 
-  if (output_rb.empty()) {
+  // Read and write offset are the same: the ring is full, which takes its valid bit, unless this pass wrote nothing.
+  // Then it is empty, at the start of a sound for example, and has to keep the bit: the title counts a whole ring of output
+  // without it (Swap Force sub_82FA0000) and would play what was left in there.
+  if (wrote_any && output_rb.empty()) {
     data.output_buffer_valid = 0;
   }
 
@@ -353,17 +387,20 @@ void XmaContext::SwapInputBuffer(XMA_CONTEXT_DATA* data) {
   data->input_buffer_read_offset = kBitsPerPacketHeader;
 }
 
+// Whether the read offset sits on the loop end. A loop end inside the packet header means the stream has none
+// (upstream rexglue-sdk f4ed3d73, #637: it was clamped up to the header's end, so a read offset there counted as
+// the loop end and jumped back to the loop start).
+static bool IsAtLoopEnd(const XMA_CONTEXT_DATA& data, uint32_t bits_per_packet_header) {
+  return data.loop_count > 0 && data.loop_end >= bits_per_packet_header &&
+         data.input_buffer_read_offset == data.loop_end;
+}
+
 void XmaContext::UpdateLoopStatus(XMA_CONTEXT_DATA* data) {
-  if (data->loop_count == 0) {
+  if (!IsAtLoopEnd(*data, kBitsPerPacketHeader)) {
     return;
   }
 
   const uint32_t loop_start = std::max(kBitsPerPacketHeader, data->loop_start);
-  const uint32_t loop_end = std::max(kBitsPerPacketHeader, data->loop_end);
-
-  if (data->input_buffer_read_offset != loop_end) {
-    return;
-  }
 
   data->input_buffer_read_offset = loop_start;
   loop_start_skip_pending_ = true;
@@ -553,28 +590,25 @@ void XmaContext::StoreContextMerged(const XMA_CONTEXT_DATA& data,
     fresh.input_buffer_1_valid = 0;
   }
 
-  if (initial_data.output_buffer_valid && !data.output_buffer_valid) {
+  // This pass filled the ring up to the read offset it started with. A title that read meanwhile has made room again and
+  // set the bit itself (Swap Force sub_82FA0090), so the ring is only full if the offsets are still the same.
+  if (initial_data.output_buffer_valid && !data.output_buffer_valid &&
+      fresh.output_buffer_read_offset == data.output_buffer_write_offset) {
     fresh.output_buffer_valid = 0;
   }
 
   fresh.input_buffer_read_offset = data.input_buffer_read_offset;
   fresh.error_status = data.error_status;
   fresh.current_buffer = data.current_buffer;
-  // The output read offset is the game's: it moves it on as its voice plays, also while a decode
-  // runs. Only a reset here (ClearLocked) changes it on this side. Writing back the value read
-  // when the decode started took back what the voice had played meanwhile: the decoder then saw
-  // a fuller buffer, wrote less, and the voice played its 16 blocks again. Giants' title music
-  // on the Ayn Thor, where a decode takes longer: 40 % of its frames repeated (2026-11-30).
-  if (data.output_buffer_read_offset != initial_data.output_buffer_read_offset) {
-    fresh.output_buffer_read_offset = data.output_buffer_read_offset;
-  }
+  // Not output_buffer_read_offset: only the title moves it, also while we decode, and the value loaded at the start
+  // would undo that (SuperChargers: 7 in the context by now, 5 put back).
 
   fresh.Store(context_ptr);
 }
 
-void XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data) {
+bool XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* data) {
   if (!current_frame_remaining_subframes_) {
-    return;
+    return false;
   }
 
   if (loop_frame_output_limit_ > 0) {
@@ -585,7 +619,7 @@ void XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* 
       remaining_subframe_blocks_in_output_buffer_ -= data->output_buffer_padding;
       current_frame_remaining_subframes_ = 0;
       loop_frame_output_limit_ = 0;
-      return;
+      return false;
     }
   }
 
@@ -616,6 +650,7 @@ void XmaContext::Consume(memory::RingBuffer* output_rb, const XMA_CONTEXT_DATA* 
 
   remaining_subframe_blocks_in_output_buffer_ -= subframes_to_write + headroom;
   current_frame_remaining_subframes_ -= subframes_to_write;
+  return true;
 }
 
 int XmaContext::PrepareDecoder(int sample_rate, bool is_two_channel) {
@@ -727,11 +762,7 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
 
   // Loop-end frame: decode it here (output limited to loop_subframe_end),
   // jump to loop_start afterwards in the next-offset step.
-  bool is_loop_end_frame = false;
-  if (data->loop_count > 0) {
-    const uint32_t loop_end = std::max(kBitsPerPacketHeader, data->loop_end);
-    is_loop_end_frame = (data->input_buffer_read_offset == loop_end);
-  }
+  const bool is_loop_end_frame = IsAtLoopEnd(*data, kBitsPerPacketHeader);
 
   if (!data->output_buffer_block_count) {
     REXAPU_ERROR("XmaContext {}: Error - Received 0 for output_buffer_block_count!", id());
@@ -809,6 +840,15 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
   if (packet_info.current_frame_size_ == 0) {
     const uint8_t* next_packet = GetNextPacket(data, next_packet_index, current_input_packet_count);
     if (!next_packet) {
+      // Only where the header really is cut by the packet's end: with room for a whole one, this is
+      // the padding or end marker after the stream's last frame.
+      uint32_t skipped;
+      if (kBitsPerPacket - relative_offset < kBitsPerFrameHeader && split_header_log.Next(skipped)) {
+        REXAPU_WARN(
+            "XmaContext {}: a frame header runs over the end of the input (packet {} of {}) and no "
+            "next buffer is queued; a late refill, unless the sound ends here ({} more not logged)",
+            id(), packet_index, current_input_packet_count, skipped);
+      }
       SwapInputBuffer(data);
       return;
     }
@@ -847,6 +887,13 @@ void XmaContext::Decode(XMA_CONTEXT_DATA* data) {
       const uint8_t* next_packet =
           GetNextPacket(data, next_packet_index, current_input_packet_count);
       if (!next_packet) {
+        uint32_t skipped;
+        if (split_frame_log.Next(skipped)) {
+          REXAPU_WARN(
+              "XmaContext {}: a frame runs over the end of the input (packet {} of {}) and no next "
+              "buffer is queued; a late refill, the sound may end here ({} more not logged)",
+              id(), packet_index, current_input_packet_count, skipped);
+        }
         data->error_status = 4;
         return;
       }

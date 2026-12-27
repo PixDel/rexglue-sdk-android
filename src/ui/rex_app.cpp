@@ -34,6 +34,7 @@
 #include <rex/system.h>
 #include <rex/system/achievement_manager.h>
 #include <rex/system/gpu_plugin.h>
+#include <rex/system/gpu_start_guard.h>
 #include <rex/system/kernel_state.h>
 #include <rex/system/xthread.h>
 #include <rex/ui/graphics_provider.h>
@@ -111,17 +112,21 @@ bool ReXApp::OnInitialize() {
 bool ReXApp::SetupEnvironment() {
   auto exe_dir = rex::filesystem::GetExecutableFolder();
 
+  // The folders below come from settings text, which is UTF-8 (the command line arrives as UTF-8 too):
+  // rex::to_path, not path(std::string), which on Windows reads the text in the ANSI code page, so a
+  // folder with an umlaut in its name became another folder (the letter read as two others). Upstream rexglue #672;
+  // a test with --user_data_root in such a folder wrote into the wrong one (2026-12-01).
   std::filesystem::path game_dir;
   std::string game_data_cvar = REXCVAR_GET(game_data_root);
   if (!game_data_cvar.empty()) {
-    game_dir = game_data_cvar;
+    game_dir = rex::to_path(game_data_cvar);
   }
 
   // User data: cvar override, or platform user directory
   std::filesystem::path user_dir;
   std::string user_data_cvar = REXCVAR_GET(user_data_root);
   if (!user_data_cvar.empty()) {
-    user_dir = user_data_cvar;
+    user_dir = rex::to_path(user_data_cvar);
   } else {
     user_dir = rex::filesystem::GetUserFolder() / GetName();
   }
@@ -130,14 +135,14 @@ bool ReXApp::SetupEnvironment() {
   std::filesystem::path update_dir;
   std::string update_data_cvar = REXCVAR_GET(update_data_root);
   if (!update_data_cvar.empty()) {
-    update_dir = update_data_cvar;
+    update_dir = rex::to_path(update_data_cvar);
   }
 
   // Cache: cvar override, or user_dir/cache
   std::filesystem::path cache_dir;
   std::string cache_root_cvar = REXCVAR_GET(cache_root);
   if (!cache_root_cvar.empty()) {
-    cache_dir = cache_root_cvar;
+    cache_dir = rex::to_path(cache_root_cvar);
   } else {
     cache_dir = user_dir / "cache";
   }
@@ -145,7 +150,7 @@ bool ReXApp::SetupEnvironment() {
   std::filesystem::path metadata_dir;
   std::string metadata_root_cvar = REXCVAR_GET(metadata_root);
   if (!metadata_root_cvar.empty()) {
-    metadata_dir = metadata_root_cvar;
+    metadata_dir = rex::to_path(metadata_root_cvar);
   }
 
   PathConfig path_config{game_dir,  user_dir,     update_dir,
@@ -327,6 +332,11 @@ bool ReXApp::SetupPresentation() {
   config_.input_factory = REX_INPUT_BACKEND(rex::input::CreateDefaultInputSystem);
   config_.kernel_init = rex::kernel::InitializeKernel;
 
+  // Before the game loads its plugin: the Native renderer is left out after a failed start.
+  if (!resolved_defaults_.user_data_root.empty()) {
+    rex::system::SetGpuStartGuardFile(resolved_defaults_.user_data_root / "native_renderer.txt",
+                                      REXGLUE_BUILD_STAMP);
+  }
   OnPreSetup(config_);
 
   if (!config_.graphics && !config_.gpu_plugin.empty()) {
@@ -342,9 +352,20 @@ bool ReXApp::SetupPresentation() {
   }
 
   if (config_.graphics) {
+    // Not earlier: a start that only writes the settings for a launcher ends in OnPreSetup.
+    rex::system::NoteGpuStarting();
     X_STATUS status = config_.graphics->SetupPresentation(&app_context());
     if (XFAILED(status)) {
       REXLOG_ERROR("Graphics presentation setup failed: {:08X}", status);
+      if (rex::system::NoteGpuFailed("its Vulkan device or presenter could not be made")) {
+        // Without a word the game would just not start.
+        const bool german = rex::cvar::GetFlagByName("user_language") == "3";  // XLanguage::kGerman, set by the game
+        rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error,
+                                  german ? "Der Renderer \"Native\" (Vulkan) konnte auf diesem PC nicht starten. Starte das "
+                                           "Spiel noch einmal: Dann nimmt es den normalen Renderer."
+                                         : "The Native renderer (Vulkan) could not start on this PC. Start the "
+                                           "game again: it uses the standard renderer then.");
+      }
       return false;
     }
   }
@@ -546,6 +567,10 @@ void ReXApp::OnClosing(ui::UIEvent& e) {
   if (runtime_ && runtime_->kernel_state()) {
     runtime_->kernel_state()->TerminateTitle();
   }
+  if (runtime_ && runtime_->graphics_system()) {
+    runtime_->graphics_system()->FlushShaderStorage();
+  }
+  rex::system::NoteGpuClosed();
   // Hard-exit rather than run subsystem teardown, which can deadlock on a host
   // lock still held by a straggler TerminateTitle left running. Flush (not
   // ShutdownLogging, which frees loggers a straggler may still use); the OS
@@ -600,6 +625,7 @@ void ReXApp::OnRestored(ui::UIEvent& e) {
 void ReXApp::OnDestroy() {
   // Notify subclass before cleanup
   OnShutdown();
+  rex::system::NoteGpuClosed();
 
   // Unregister overlay keybinds before destroying dialogs
   rex::ui::UnregisterBind("bind_debug_overlay");

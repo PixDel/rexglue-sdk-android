@@ -30,6 +30,7 @@
 #include <rex/literals.h>
 #include <rex/platform.h>
 #include <rex/thread/timer_queue.h>
+#include <rex/thread/wait_stats.h>
 
 namespace rex::thread {
 
@@ -122,6 +123,47 @@ void SyncMemory();
 
 // Sleeps the current thread for at least as long as the given duration.
 void Sleep(std::chrono::microseconds duration);
+
+// Naps the current thread for about the given short time (tens to hundreds of microseconds). On Windows through a
+// high-resolution waitable timer, woken within ~0.5 ms (Sleep above rounds to whole milliseconds, and a timed Sleep
+// lasts a whole timer tick, 1 to 15.6 ms); elsewhere as Sleep. Falls back to MaybeYield when no such timer exists.
+void Nap(std::chrono::microseconds duration);
+
+// A yield inside a guest's wait loop (NtYieldExecution; Core of Light #136, 2026-12-03: Spyro's Adventure's game
+// thread polled with a yield per round and ran a host core at 94 % at a 60 FPS cap). Only a pure poll naps: the
+// guest's own time between two calls (from the end of one yield to the next call) is a few microseconds there, while
+// a loop that does real work between yields (a worker handing off, a spinlock taken again after some work) has more
+// than kNewWait and starts a new wait each time, so it only ever yields as MaybeYield does. A poll yields for its
+// first millisecond as before, so short waits stay as quick; after that each call naps 0.2 ms.
+inline void BackoffYield() {
+  using Clock = std::chrono::steady_clock;
+  constexpr auto kNewWait = std::chrono::microseconds(50);
+  constexpr auto kYieldOnly = std::chrono::milliseconds(1);
+  constexpr auto kNap = std::chrono::microseconds(200);
+  struct State {
+    Clock::time_point start{};
+    Clock::time_point last{};
+    WaitStats* stats = nullptr;  // this thread's counters for the log (wait_stats.h)
+  };
+  static thread_local State s;
+  if (!s.stats) s.stats = RegisterWaitStats();
+  const Clock::time_point now = Clock::now();
+  const auto ns = [](Clock::duration d) { return uint64_t(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count()); };
+  WaitStats::Add(s.stats->polls, 1);
+  if (now - s.last > kNewWait) {
+    s.start = now;
+  } else {
+    WaitStats::Add(s.stats->poll_gap_ns, ns(now - s.last));
+  }
+  const bool nap = now - s.start >= kYieldOnly;
+  if (!nap) {
+    MaybeYield();
+  } else {
+    Nap(kNap);
+  }
+  s.last = Clock::now();  // the yield or nap itself isn't the guest's time
+  WaitStats::Add(nap ? s.stats->poll_nap_ns : s.stats->poll_yield_ns, ns(s.last - now));
+}
 template <typename Rep, typename Period>
 void Sleep(std::chrono::duration<Rep, Period> duration) {
   Sleep(std::chrono::duration_cast<std::chrono::microseconds>(duration));

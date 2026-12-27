@@ -19,6 +19,7 @@
 #include <vector>
 
 #include <rex/assert.h>
+#include <rex/graphics/flags.h>
 #include <rex/graphics/pipeline/texture/util.h>
 #include <rex/graphics/register_file.h>
 #include <rex/graphics/shared_memory.h>
@@ -55,13 +56,6 @@ namespace rex::graphics {
 // because textures are streamed this way anyway.
 class TextureCache {
  public:
-  // Hard limit, originating from the half-pixel offset filling hack in the
-  // resolve shaders only filling up to 3 pixels, due to the bit counts used for
-  // passing the scale to shaders, and because the full 490 MB EDRAM buffer is
-  // within the minimum Direct3D 12 requirement of 128 * 2^20 texels in a single
-  // buffer binding (counted as R32 for a byte address buffer).
-  static constexpr uint32_t kMaxDrawResolutionScaleAlongAxis = 7;
-
   TextureCache(const TextureCache& texture_cache) = delete;
   TextureCache& operator=(const TextureCache& texture_cache) = delete;
   virtual ~TextureCache();
@@ -247,6 +241,9 @@ class TextureCache {
     }
 
     void WatchCallback(const std::unique_lock<std::recursive_mutex>& global_lock, bool is_mip);
+    // Both levels load again at the next use, as after a guest write into them; their watches go
+    // (RefreshTexturePatches).
+    void MarkOutdated(const std::unique_lock<std::recursive_mutex>& global_lock);
 
     // For LRU caching - updates the last usage frame and moves the texture to
     // the end of the usage queue. Must be called any time the texture is
@@ -297,6 +294,10 @@ class TextureCache {
   // Visits the textures with the base level at the 4 KB physical page. The visitor must not create
   // or destroy textures.
   void ForEachTextureAtBasePage(uint32_t base_page, const std::function<void(Texture&)>& visit);
+  // Every texture, in no order; and one made to load again (Texture::MarkOutdated under the global
+  // lock). For RefreshTexturePatches.
+  void ForEachTexture(const std::function<void(Texture&)>& visit);
+  void MarkTextureOutdated(Texture& texture);
   // A single-level texture with packed mips keeps its base level outside the mip tail unless it is
   // 16 texels or smaller on a side.
   static bool IsBaseInPackedMipTail(const TextureKey& key) {

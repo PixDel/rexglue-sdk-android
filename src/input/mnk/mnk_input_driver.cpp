@@ -18,6 +18,7 @@
 #include <rex/ui/window.h>
 
 #include <algorithm>
+#include <atomic>
 #include <cmath>
 #include <cstdlib>
 #include <cstring>
@@ -32,8 +33,10 @@ REXCVAR_DEFINE_DOUBLE(mnk_sensitivity, 1.0, "Input", "Mouse sensitivity for righ
 
 REXCVAR_DEFINE_STRING(keybind_a, "Semicolon,Space", "Input/Keybinds/Controller", "A button");
 REXCVAR_DEFINE_STRING(keybind_b, "Quote,Backspace", "Input/Keybinds/Controller", "B button");
-REXCVAR_DEFINE_STRING(keybind_x, "L", "Input/Keybinds/Controller", "X button");
-REXCVAR_DEFINE_STRING(keybind_y, "P", "Input/Keybinds/Controller", "Y button");
+// Left and right click press X and Y as well: the Skylanders games attack with them, and with only the
+// keyboard bound the mouse did nothing. Clicks in a menu don't reach the game (menus hide game input).
+REXCVAR_DEFINE_STRING(keybind_x, "L,LMB", "Input/Keybinds/Controller", "X button");
+REXCVAR_DEFINE_STRING(keybind_y, "P,RMB", "Input/Keybinds/Controller", "Y button");
 REXCVAR_DEFINE_STRING(keybind_left_trigger, "Q,I", "Input/Keybinds/Controller", "Left trigger");
 REXCVAR_DEFINE_STRING(keybind_right_trigger, "E,O", "Input/Keybinds/Controller", "Right trigger");
 REXCVAR_DEFINE_STRING(keybind_left_shoulder, "1", "Input/Keybinds/Controller", "Left shoulder");
@@ -198,6 +201,12 @@ void MnkInputDriver::DetachFromWindow() {
 
 bool MnkInputDriver::IsEnabled() const {
   return REXCVAR_GET(mnk_mode);
+}
+
+static std::atomic<bool> g_right_click_taken{false};
+
+void SetRightClickTaken(bool taken) {
+  g_right_click_taken.store(taken, std::memory_order_relaxed);
 }
 
 static bool IsBindPressed(const bool (&key_down)[256], const std::string& cvar_val) {
@@ -505,7 +514,9 @@ void MnkInputDriver::OnMouseDown(rex::ui::MouseEvent& e) {
       SetKeyState(static_cast<uint16_t>(VirtualKey::kLButton), true);
       break;
     case rex::ui::MouseEvent::Button::kRight:
-      SetKeyState(static_cast<uint16_t>(VirtualKey::kRButton), true);
+      if (!g_right_click_taken.load(std::memory_order_relaxed)) {
+        SetKeyState(static_cast<uint16_t>(VirtualKey::kRButton), true);
+      }
       break;
     case rex::ui::MouseEvent::Button::kMiddle:
       SetKeyState(static_cast<uint16_t>(VirtualKey::kMButton), true);

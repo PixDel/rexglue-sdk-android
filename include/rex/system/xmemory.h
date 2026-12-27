@@ -331,6 +331,11 @@ class PhysicalHeap : public BaseHeap {
   // pages are large enough to skip reconciling but whose parent's are not.
   std::unique_lock<std::recursive_mutex> AcquireHostPageReconcileLock() const override;
 
+  // Tells the invalidation callbacks that what they know about the memory of a
+  // new allocation is out of date. Takes the global critical region, so
+  // heap_mutex_ must not be held.
+  void InvalidateNewAllocation(uint32_t address, uint32_t size);
+
   VirtualHeap* parent_heap_;
 
   uint32_t system_page_size_;
@@ -625,5 +630,15 @@ class Memory {
   std::vector<std::pair<PhysicalMemoryInvalidationCallback, void*>*>
       physical_memory_invalidation_callbacks_;
 };
+
+// Unit-test seam for the physical-heap release race. When a hook is set,
+// PhysicalHeap::Release calls it on the releasing thread after the parent
+// (physical) release and before this view's page-table release. Tests only:
+// the runtime never sets it (one atomic load per physical release).
+namespace heaprace {
+using ReleaseWindowHook = void (*)(void* context);
+void SetReleaseWindowHook(ReleaseWindowHook hook, void* context);
+void CallReleaseWindowHook();
+}  // namespace heaprace
 
 }  // namespace rex::memory

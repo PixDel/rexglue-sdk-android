@@ -95,6 +95,7 @@ class VulkanDevice {
     VkDeviceSize nonCoherentAtomSize = 256;
 
     bool robustBufferAccess = false;
+    bool shaderStorageImageExtendedFormats = false;
     bool fullDrawIndexUint32 = false;
     bool independentBlend = false;
     bool geometryShader = false;
@@ -154,6 +155,10 @@ class VulkanDevice {
     // VK_KHR_dynamic_rendering (#55, promoted to 1.3)
 
     bool dynamicRendering = false;
+
+    // VK_EXT_pipeline_creation_cache_control (#298, promoted to 1.3; only looked at there)
+
+    bool pipelineCreationCacheControl = false;
 
     // VK_EXT_non_seamless_cube_map (#423)
 

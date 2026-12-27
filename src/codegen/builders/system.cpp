@@ -55,10 +55,12 @@ bool build_db16cyc(BuilderContext& ctx) {
 }
 
 bool build_cctpl(BuilderContext& ctx) {
-  // Xenon "thread priority low": games lower it around spin-wait delays (db16cyc runs) so the
-  // sibling hardware thread gets the core. Recompiled, those waits spin a whole host core at full
-  // speed; REX_SPIN_PAUSE backs off (and sleeps briefly when a thread keeps spinning).
-  ctx.println("\tREX_SPIN_PAUSE();");
+  // Xenon "thread priority low": guest code lowers it inside spin-wait delays so the core's other
+  // hardware thread gets the cycles. Recompiled, such a wait ran a host core at full speed for as
+  // long as it lasted; REX_SPIN_PAUSE (rex/thread/spin_pause.h) hints the CPU on a short wait and
+  // gives the core away on a long one (Core of Light #136: a Steam Deck's fan at full speed). The
+  // cctpl's own address tells one wait (the same cctpl again and again) from separate ones.
+  ctx.println("\tREX_SPIN_PAUSE(0x{:08X});", ctx.base);
   return true;
 }
 
@@ -149,16 +151,6 @@ bool build_dcbtst(BuilderContext& ctx) {
   return true;
 }
 
-bool build_dcbz(BuilderContext& ctx) {
-  // Compute EA, align to 32-byte cache line, apply physical offset
-  ctx.print("\t{} = (", ctx.ea());
-  if (ctx.insn.operands[0] != 0)
-    ctx.print("{}.u32 + ", ctx.r(ctx.insn.operands[0]));
-  ctx.println("{}.u32) & ~31;", ctx.r(ctx.insn.operands[1]));
-  ctx.println("\tmemset((void*)REX_RAW_ADDR({}), 0, 32);", ctx.ea());
-  return true;
-}
-
 bool build_dcbzl(BuilderContext& ctx) {
   // Compute EA, align to 128-byte cache line, apply physical offset
   ctx.print("\t{} = (", ctx.ea());
@@ -167,6 +159,15 @@ bool build_dcbzl(BuilderContext& ctx) {
   ctx.println("{}.u32) & ~127;", ctx.r(ctx.insn.operands[1]));
   ctx.println("\tmemset((void*)REX_RAW_ADDR({}), 0, 128);", ctx.ea());
   return true;
+}
+
+bool build_dcbz(BuilderContext& ctx) {
+  // The Xenon's cache line is 128 bytes, and a plain dcbz clears all of it: titles clear buffers
+  // with plain dcbz stepping 0x80 (the Skylanders games have two such loops each, the same
+  // library code at e.g. SuperChargers' sub_8286E658, clearing 256 or 512 bytes, and a copy loop
+  // that clears whole destination lines). Clearing 32 left three quarters of each line as it was.
+  // Upstream rexglue-sdk d8dbcd56 ("clear the 128-byte cache line on a plain dcbz", #627).
+  return build_dcbzl(ctx);
 }
 
 bool build_dcbst(BuilderContext& ctx) {

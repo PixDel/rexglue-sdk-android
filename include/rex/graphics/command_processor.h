@@ -23,6 +23,7 @@
 #include <vector>
 
 #include <rex/graphics/register_file.h>
+#include <rex/graphics/util/draw_list.h>
 #include <rex/graphics/registers.h>
 #include <rex/graphics/xenos.h>
 #include <rex/memory.h>
@@ -163,6 +164,7 @@ class CommandProcessor {
   // awaited.
   virtual void InitializeShaderStorage(const std::filesystem::path& cache_root, uint32_t title_id,
                                        bool blocking);
+  virtual void FlushShaderStorage() {}
 
   void InitializeRingBuffer(uint32_t ptr, uint32_t size_log2);
   void EnableReadPointerWriteBack(uint32_t ptr, uint32_t block_size_log2);
@@ -220,9 +222,23 @@ class CommandProcessor {
   virtual void PrepareForWait();
   virtual void ReturnFromWait();
 
+  // How long the command processor thread waited for the guest: for new commands in the ring, and
+  // in WAIT_REG_MEM packets. For the statistics of the backends; measured only while
+  // measure_guest_waits_ is set, and used by this thread only.
+  struct GuestWaits {
+    uint64_t ring_ns = 0;
+    uint64_t ring_count = 0;
+    uint64_t packet_ns = 0;
+    uint64_t packet_count = 0;
+  };
+  bool measure_guest_waits_ = false;
+  GuestWaits guest_waits_;
+
   uint32_t ExecutePrimaryBuffer(uint32_t start_index, uint32_t end_index);
   virtual void OnPrimaryBufferEnd() {}
-  void ExecuteIndirectBuffer(uint32_t ptr, uint32_t length);
+  // False only when a wait packet in the buffer was stopped because the worker is shutting down,
+  // so the caller ends too instead of running the next packets.
+  bool ExecuteIndirectBuffer(uint32_t ptr, uint32_t length);
   bool ExecutePacket(memory::RingBuffer* reader);
   bool ExecutePacketType0(memory::RingBuffer* reader, uint32_t packet);
   bool ExecutePacketType1(memory::RingBuffer* reader, uint32_t packet);
@@ -322,7 +338,9 @@ class CommandProcessor {
   std::atomic<bool> worker_running_;
   system::object_ref<system::XHostThread> worker_thread_;
 
+  std::mutex pending_fns_mutex_;
   std::queue<std::function<void()>> pending_fns_;
+  std::atomic<bool> has_pending_fns_{false};
 
   // MicroEngine binary from PM4_ME_INIT
   std::vector<uint32_t> me_bin_;
@@ -389,6 +407,7 @@ class CommandProcessor {
   void* draw_observer_user_ = nullptr;
   uint32_t observed_packet_address_ = 0;
   uint32_t debug_packet_address_ = 0, debug_packet_ = 0;  // bring-up (NXR_DEBUG_REG)
+  DrawList draw_list_;  // gpu_draw_list
 
   bool paused_ = false;
 
@@ -434,6 +453,9 @@ class CommandProcessor {
   reg::DC_LUT_30_COLOR gamma_ramp_256_entry_table_[256] = {};
   reg::DC_LUT_PWL_DATA gamma_ramp_pwl_rgb_[128][3] = {};
   uint32_t gamma_ramp_rw_component_ = 0;
+  // Occlusion query commands so far, logged at 1, 100, 10000, ...
+  uint64_t occlusion_query_events_ = 0;
+  uint64_t occlusion_query_events_log_at_ = 1;
   // Whether the gpu log takes debug lines (for writes to unknown registers), asked once per
   // primary buffer: asked on every register write, the logger calls were ~3 % of the command
   // thread's time in Spyro's Adventure.

@@ -16,6 +16,7 @@
 #include <atomic>
 #include <cstdint>
 #include <memory>
+#include <mutex>
 #include <string_view>
 
 #include <SDL3/SDL.h>
@@ -92,6 +93,12 @@ class WindowSDL final : public Window {
   SDL_Window* sdl_window_ = nullptr;
   SDL_WindowID sdl_window_id_ = 0;
   std::atomic<bool> paint_pending_{false};
+#if REX_PLATFORM_ANDROID
+  // Held by whoever uses the presenter's surface: the UI thread while it paints or handles a window event, Java's
+  // thread while it takes the surface away.
+  std::recursive_timed_mutex android_surface_mutex_;
+  std::atomic<bool> android_surface_exists_{true};
+#endif
   // Auto-hide cursor bookkeeping (CursorVisibility::kAutoHidden).
   SDL_TimerID cursor_hide_timer_ = 0;
 };

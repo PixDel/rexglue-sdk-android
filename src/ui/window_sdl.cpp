@@ -15,6 +15,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <chrono>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -150,15 +151,27 @@ WindowSDL::~WindowSDL() {
 
 #if REX_PLATFORM_ANDROID
 void WindowSDL::AndroidSurfaceDestroyed() {
-  // On Java's thread while SDL's UI thread is paused (blocked in its event loop until the app
-  // resumes): waiting for the UI thread here would never end. The presenter's surface calls guard
-  // themselves against its paint thread.
+  // On Java's thread. SDL's UI thread pauses in its event loop, but only once it gets there: it may still be painting,
+  // and it crashed in vkAcquireNextImageKHR when the swapchain went away under it (the picture stayed black after the
+  // home button or standby, Ayn Thor). So its paint ends first. The presenter's surface calls guard themselves against
+  // the guest's paint thread.
+  android_surface_exists_ = false;
+  std::unique_lock<std::recursive_timed_mutex> lock(android_surface_mutex_, std::chrono::seconds(2));
+  if (!lock.owns_lock()) {
+    // Without the swapchain under it: the paint gets an error once Android has dropped the surface, and
+    // AndroidSurfaceCreated lets go of the old one.
+    REXLOG_WARN("Android: the window's surface goes away while a paint still waits for it");
+    return;
+  }
   REXLOG_INFO("Android: the window's surface goes away; the presenter lets go of it");
   OnSurfaceChanged(false);
 }
 
 void WindowSDL::AndroidSurfaceCreated() {
+  android_surface_exists_ = true;
   app_context().CallInUIThread([this]() {
+    std::lock_guard<std::recursive_timed_mutex> lock(android_surface_mutex_);
+    if (!android_surface_exists_) return;  // gone again by now, the next one calls again
     REXLOG_INFO("Android: a new window surface; the presenter attaches to it");
     OnSurfaceChanged(true);
     // A paint request made while the app was paused may never have been handled; with it still
@@ -503,10 +516,18 @@ void WindowSDL::RequestPaintImpl() {
 
 void WindowSDL::HandlePaintEvent() {
   paint_pending_.store(false, std::memory_order_release);
+#if REX_PLATFORM_ANDROID
+  std::lock_guard<std::recursive_timed_mutex> lock(android_surface_mutex_);
+#endif
   OnPaint();
 }
 
 void WindowSDL::HandleWindowEvent(SDL_Event& event) {
+#if REX_PLATFORM_ANDROID
+  // Not while closing: the window, and the mutex with it, may be gone afterwards.
+  std::unique_lock<std::recursive_timed_mutex> lock(android_surface_mutex_, std::defer_lock);
+  if (event.type != SDL_EVENT_WINDOW_CLOSE_REQUESTED) lock.lock();
+#endif
   WindowDestructionReceiver destruction_receiver(this);
   switch (event.type) {
     case SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED:

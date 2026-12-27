@@ -390,6 +390,9 @@ class SpirvShaderTranslator : public ShaderTranslator {
     unsigned int spirv_version;
 
     uint32_t max_storage_buffer_range;
+    // shaderStorageBufferArrayNonUniformIndexing: where the shared memory is split into several
+    // bindings, a word's binding is indexed by its address instead of chosen by a switch.
+    bool storage_buffer_array_non_uniform_indexing = false;
 
     bool full_draw_index_uint32;
 

@@ -115,6 +115,7 @@ class VulkanDevice {
     // VK_KHR_sampler_mirror_clamp_to_edge (#15, promoted to 1.2)
 
     bool samplerMirrorClampToEdge = false;
+    bool shaderStorageBufferArrayNonUniformIndexing = false;
 
     // VK_KHR_uniform_buffer_standard_layout (#253, promoted to 1.2)
 

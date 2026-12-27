@@ -30,6 +30,7 @@
 // dxbc_translator.cpp: the pixel position at resolution scale as each host pixel's centre.
 
 REXCVAR_DECLARE(int32_t, shader_cache_salt);  // flags.cpp
+REXCVAR_DECLARE(bool, vulkan_index_shared_memory);  // flags.cpp
 
 namespace rex::graphics {
 
@@ -51,6 +52,9 @@ SpirvShaderTranslator::Features::Features(bool all)
 
 SpirvShaderTranslator::Features::Features(const ui::vulkan::VulkanDevice* const vulkan_device)
     : max_storage_buffer_range(vulkan_device->properties().maxStorageBufferRange),
+      storage_buffer_array_non_uniform_indexing(
+          REXCVAR_GET(vulkan_index_shared_memory) &&
+          vulkan_device->properties().shaderStorageBufferArrayNonUniformIndexing),
       full_draw_index_uint32(vulkan_device->properties().fullDrawIndexUint32),
       vertex_pipeline_stores_and_atomics(
           vulkan_device->properties().vertexPipelineStoresAndAtomics),
@@ -4156,6 +4160,27 @@ spv::Id SpirvShaderTranslator::LoadUint32FromSharedMemory(spv::Id address_dwords
   spv::Id binding_address = builder_->createBinOp(
       spv::OpBitwiseAnd, type_int_, address_dwords_int,
       builder_->makeIntConstant(int((uint32_t(1) << binding_address_bits) - 1)));
+
+  if (features_.storage_buffer_array_non_uniform_indexing &&
+      features_.spirv_version >= spv::Spv_1_5) {
+    // No control flow, so that the driver can request all the words of a vertex at once: with a
+    // switch per word each waits for the one before (Adreno 740: 4 us more per draw).
+    // Masked, as an index out of bounds is undefined; the addresses are in the 512 MB anyway.
+    binding_index = builder_->createBinOp(spv::OpBitwiseAnd, type_uint_, binding_index,
+                                          builder_->makeUintConstant((1u << binding_count_log2) - 1));
+    builder_->addCapability(spv::CapabilityShaderNonUniform);
+    builder_->addCapability(spv::CapabilityStorageBufferArrayNonUniformIndexing);
+    builder_->addDecoration(binding_index, spv::DecorationNonUniform);
+    id_vector_temp_.clear();
+    id_vector_temp_.push_back(binding_index);
+    // The only SSBO struct member.
+    id_vector_temp_.push_back(const_int_0_);
+    id_vector_temp_.push_back(binding_address);
+    spv::Id word_pointer =
+        builder_->createAccessChain(storage_class, buffers_shared_memory_, id_vector_temp_);
+    builder_->addDecoration(word_pointer, spv::DecorationNonUniform);
+    return builder_->createLoad(word_pointer, spv::NoPrecision);
+  }
 
   auto value_phi_op =
       std::make_unique<spv::Instruction>(builder_->getUniqueId(), type_uint_, spv::OpPhi);

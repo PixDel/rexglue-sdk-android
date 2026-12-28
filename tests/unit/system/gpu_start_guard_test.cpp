@@ -251,6 +251,24 @@ TEST_CASE("start guard: trying the device forgets no failure", "[gpu_start_guard
   CHECK(Skips(file, kAutomatic, "build 3"));
 }
 
+TEST_CASE("start guard: ended in the background while starting says nothing", "[gpu_start_guard]") {
+  TempFile file;
+  {
+    GpuStartGuard guard = Start(file);
+    guard.Starting();
+    guard.Away(true);
+  }
+  CHECK_FALSE(Skips(file));
+  // In front again it counts as before.
+  {
+    GpuStartGuard guard = Start(file);
+    guard.Starting();
+    guard.Away(true);
+    guard.Away(false);
+  }
+  CHECK(Skips(file));
+}
+
 TEST_CASE("start guard: a broken file and one of an older build", "[gpu_start_guard]") {
   TempFile file;
   std::filesystem::create_directories(file.path.parent_path());

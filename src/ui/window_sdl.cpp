@@ -38,6 +38,7 @@
 
 #include <rex/ui/surface_mac.h>
 #elif REX_PLATFORM_ANDROID
+#include <rex/system/gpu_start_guard.h>
 #include <rex/ui/surface_android.h>
 #include <jni.h>
 #else
@@ -156,6 +157,7 @@ void WindowSDL::AndroidSurfaceDestroyed() {
   // home button or standby, Ayn Thor). So its paint ends first. The presenter's surface calls guard themselves against
   // the guest's paint thread.
   android_surface_exists_ = false;
+  rex::system::NoteGpuAway(true);
   std::unique_lock<std::recursive_timed_mutex> lock(android_surface_mutex_, std::chrono::seconds(2));
   if (!lock.owns_lock()) {
     // Without the swapchain under it: the paint gets an error once Android has dropped the surface, and
@@ -169,6 +171,7 @@ void WindowSDL::AndroidSurfaceDestroyed() {
 
 void WindowSDL::AndroidSurfaceCreated() {
   android_surface_exists_ = true;
+  rex::system::NoteGpuAway(false);
   app_context().CallInUIThread([this]() {
     std::lock_guard<std::recursive_timed_mutex> lock(android_surface_mutex_);
     if (!android_surface_exists_) return;  // gone again by now, the next one calls again

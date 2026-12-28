@@ -170,6 +170,16 @@ void GpuStartGuard::Answering(bool answers) {
   }
 }
 
+void GpuStartGuard::Away(bool away) {
+  if (phase_ != Phase::kStarting && phase_ != Phase::kNoAnswer) {
+    return;
+  }
+  // Only the file says "running", which the next start takes for ended from outside.
+  const Phase phase = phase_;
+  Store(away ? Phase::kRunning : phase);
+  phase_ = phase;
+}
+
 void GpuStartGuard::Failed(GpuFailure failure, std::string_view reason) {
   const Phase phase = phase_ == Phase::kNoAnswer ? phase_before_ : phase_;
   if (phase == Phase::kStarting || phase == Phase::kRunning) {
@@ -367,6 +377,13 @@ void NoteGpuAnswering(bool answers) {
   std::lock_guard lock(g_mutex);
   if (GpuStartGuard* const guard = ActiveGuard()) {
     guard->Answering(answers);
+  }
+}
+
+void NoteGpuAway(bool away) {
+  std::lock_guard lock(g_mutex);
+  if (GpuStartGuard* const guard = ActiveGuard()) {
+    guard->Away(away);
   }
 }
 

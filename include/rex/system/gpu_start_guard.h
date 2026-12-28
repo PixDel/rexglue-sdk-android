@@ -72,6 +72,9 @@ class GpuStartGuard {
   void Running();
   // The graphics card has not answered for seconds, or answers again.
   void Answering(bool answers);
+  // The program is in the background, or in front again (Android). The system or the player may end
+  // it there without a word, which says nothing about the renderer.
+  void Away(bool away);
   void Failed(GpuFailure failure, std::string_view reason);
   // The program crashed.
   void Crashed(CrashPlace place);
@@ -130,6 +133,7 @@ void NoteGpuStarting();
 void NoteGpuGameLaunched();
 void NoteGpuRunning();
 void NoteGpuAnswering(bool answers);
+void NoteGpuAway(bool away);
 // True if this ends the start: the renderer's failure is remembered.
 bool NoteGpuFailed(GpuFailure failure, std::string_view reason);
 // From the program's crash handler, with the crashing thread's call chain (WhoseCrash). Only

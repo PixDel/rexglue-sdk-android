@@ -2,6 +2,7 @@
 
 # Core UI sources
 set(REXUI_CORE_SOURCES
+    graphics_adapters.cpp
     graphics_upload_buffer_pool.cpp
     graphics_util.cpp
     image_decode.cpp
@@ -11,6 +12,7 @@ set(REXUI_CORE_SOURCES
     keybinds.cpp
     menu_item.cpp
     presenter.cpp
+    session_health.cpp
     renderdoc_api.cpp
     sdl_virtual_key.cpp
     window.cpp

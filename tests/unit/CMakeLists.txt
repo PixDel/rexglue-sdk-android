@@ -3,6 +3,7 @@
 add_executable(unit_tests
     test_memory.cpp
     audio/callback_pace_test.cpp
+    audio/ring_repeat_test.cpp
     memory/heap_allocation_test.cpp
     memory/copy_and_swap_test.cpp
     memory/physical_release_race_test.cpp
@@ -21,8 +22,10 @@ add_executable(unit_tests
     core/wait_multiple_test.cpp
     ppc/context_test.cpp
     ppc/import_function_test.cpp
+    ppc/log2_estimate_test.cpp
     ppc/stack_test.cpp
     system/guest_path_test.cpp
+    system/guest_priority_test.cpp
     system/achievement_manager_test.cpp
     system/function_dispatcher_test.cpp
     system/gpu_start_guard_test.cpp
@@ -35,6 +38,8 @@ add_executable(unit_tests
     graphics/edram_layout_test.cpp
     graphics/index_cache_range_test.cpp
     graphics/frame_pacing_test.cpp
+    graphics/session_health_test.cpp
+    graphics/graphics_adapters_test.cpp
     graphics/native_helpers_test.cpp
     codegen/codegen_writer_test.cpp
     codegen/output_partition_test.cpp

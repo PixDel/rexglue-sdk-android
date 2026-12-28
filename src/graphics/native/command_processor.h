@@ -865,6 +865,10 @@ class NativeCommandProcessor : public CommandProcessor {
   // Frames presented, up to the one that tells the start guard this renderer works.
   static constexpr uint32_t kStartedFrames = 120;
   uint32_t started_frames_ = 0;
+  // native_fail_test: the fault at its frame, counted in swaps.
+  void RunFailTest();
+  const bool fail_test_ = !rex::cvar::GetFlagByName("native_fail_test").empty();
+  uint32_t fail_test_frames_ = 0;
   std::unique_ptr<OutputGamma> output_gamma_;
   // swap_post_effect: made at the first frame with one. The FXAA pass reads fxaa_source_, where the
   // gamma pass puts the frame. Null when the effect is off or could not be made.
@@ -884,6 +888,7 @@ class NativeCommandProcessor : public CommandProcessor {
   uint64_t gpu_wait_frames_ = 0;
   FramePacing frame_pacing_;
   SlowMinutes slow_minutes_;
+  SlowDips slow_dips_;
   int64_t gpu_wait_since_us_ = 0;
   int gpu_wait_reports_ = 0;
   void LogGpuWait();

@@ -1,6 +1,7 @@
 #pragma once
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <cstdint>
 #include <deque>
@@ -40,10 +41,16 @@ class FenceWatcher {
 
   uint64_t completed() const { return completed_.load(std::memory_order_acquire); }
 
-  // Blocks until the submission is done; anything but VK_SUCCESS means the device is lost.
-  VkResult Await(uint64_t submission) {
+  // Blocks until the submission is done (UINT64_MAX: however long it takes) or VK_TIMEOUT; anything
+  // else but VK_SUCCESS means the device is lost.
+  VkResult Await(uint64_t submission, uint64_t timeout_ns) {
     std::unique_lock lock(mutex_);
-    done_.wait(lock, [&] { return completed() >= submission || error_ != VK_SUCCESS; });
+    const auto over = [&] { return completed() >= submission || error_ != VK_SUCCESS; };
+    if (timeout_ns == UINT64_MAX) {
+      done_.wait(lock, over);
+    } else if (!done_.wait_for(lock, std::chrono::nanoseconds(timeout_ns), over)) {
+      return VK_TIMEOUT;
+    }
     return completed() >= submission ? VK_SUCCESS : error_;
   }
 

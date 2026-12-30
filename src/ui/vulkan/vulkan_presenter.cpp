@@ -1546,7 +1546,15 @@ bool VulkanPresenter::GuestOutputImage::Initialize() {
   VkImageCreateInfo image_create_info;
   image_create_info.sType = VK_STRUCTURE_TYPE_IMAGE_CREATE_INFO;
   image_create_info.pNext = nullptr;
+#if REX_PLATFORM_ANDROID
+  // Without the driver's compression: Turnip (T30) on an Adreno 840 (Galaxy S26 Ultra) now and then
+  // read old compression data for the top 128 lines of this image, which a compute shader writes,
+  // and showed them as noise for one frame. It happened only while the UI thread paints, that is
+  // with the FPS display on. Turnip leaves an image uncompressed whose views may have any format.
+  image_create_info.flags = VK_IMAGE_CREATE_MUTABLE_FORMAT_BIT;
+#else
   image_create_info.flags = 0;
+#endif
   image_create_info.imageType = VK_IMAGE_TYPE_2D;
   image_create_info.format = format_;
   image_create_info.extent.width = extent_.width;

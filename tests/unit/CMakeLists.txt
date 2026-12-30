@@ -26,6 +26,7 @@ add_executable(unit_tests
     ppc/stack_test.cpp
     system/guest_path_test.cpp
     system/guest_priority_test.cpp
+    system/mixer_watch_test.cpp
     system/achievement_manager_test.cpp
     system/function_dispatcher_test.cpp
     system/gpu_start_guard_test.cpp
@@ -42,6 +43,7 @@ add_executable(unit_tests
     graphics/graphics_adapters_test.cpp
     graphics/native_helpers_test.cpp
     codegen/codegen_writer_test.cpp
+    codegen/memory_order_test.cpp
     codegen/output_partition_test.cpp
     codegen/output_stamp_test.cpp
     codegen/gapfill_split_test.cpp

@@ -48,8 +48,8 @@ function(rexglue_apply_target_settings target_name)
     if(UNIX AND NOT APPLE)
         # Large executable support
         if(CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64")
-            target_link_options(${target_name} PRIVATE -Wl,--no-relax)
-            target_compile_options(${target_name} PRIVATE -mcmodel=large)
+            # Small reaches 2 GB, more than any recompiled executable needs (see the top CMakeLists.txt).
+            target_compile_options(${target_name} PRIVATE -mcmodel=small)
         elseif(ANDROID)
             # ARMv8.2 (every Snapdragon since the 845, 2018): LSE atomics inline instead of the
             # outline helpers armv8-a needs (they showed up in profiles), plus fp16 and rcpc.

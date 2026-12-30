@@ -117,6 +117,9 @@ void PreciseSleep(std::chrono::nanoseconds duration);
 // it has. Android: feeds the system's performance hint session (ADPF); elsewhere a no-op. Called
 // once per guest frame from the guest's frame thread.
 void ReportFrameWork(std::chrono::nanoseconds work, std::chrono::nanoseconds target);
+// The processor time the calling thread has used so far, in nanoseconds (Windows counts it in steps of up to 15.6 ms); 0 if
+// the system doesn't say.
+uint64_t ProcessorTimeNs();
 
 // Memory barrier (request - may be ignored).
 void SyncMemory();

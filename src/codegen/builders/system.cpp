@@ -31,21 +31,26 @@ bool build_attn(BuilderContext& ctx) {
 }
 
 bool build_sync(BuilderContext& ctx) {
-  // A full memory barrier. The guest orders its accesses with it for the other threads.
+  // Full barrier, also for a store followed by a load of another address: x86 lets such a load go
+  // first (its store buffer), so a "publish mine, then look at yours" handshake needs a real fence
+  // there too. x86: a locked instruction or mfence, ARM64: dmb ish. Upstream rexglue-sdk bd833a2a
+  // (#462).
   ctx.println("\tstd::atomic_thread_fence(std::memory_order_seq_cst);");
   return true;
 }
 
 bool build_lwsync(BuilderContext& ctx) {
-  // All but a store before a later load. x86 keeps that order by itself (no instruction there); ARM64 doesn't: a
-  // released lock or a filled queue entry could be seen before what it guards, and a game's job queue lost a job
-  // now and then (Trap Team on an Ayn Thor stood still for good).
+  // Orders everything but a store followed by a load, which is what acquire-release means. x86 keeps
+  // that order by itself, so there it is no instruction and only stops the compiler from moving
+  // the accesses that are not volatile (vector loads and stores, dcbz). ARM64: dmb ish.
   ctx.println("\tstd::atomic_thread_fence(std::memory_order_acq_rel);");
   return true;
 }
 
 bool build_eieio(BuilderContext& ctx) {
-  // Orders stores (and I/O): nothing on x86, a barrier on ARM64 as for lwsync.
+  // Orders stores to memory among themselves, and accesses to device registers. Those are calls into
+  // the host here (REX_MM_LOAD/STORE), so acquire-release is enough: no instruction on x86, dmb ish
+  // on ARM64. (Upstream takes the stronger seq_cst.)
   ctx.println("\tstd::atomic_thread_fence(std::memory_order_acq_rel);");
   return true;
 }

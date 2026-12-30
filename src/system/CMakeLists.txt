@@ -48,10 +48,12 @@ set(REXSYSTEM_SOURCES
     shader_constant_overrides.cpp
     texture_patch.cpp
     draw_list_request.cpp
+    refresh_test_request.cpp
     edram_layout.cpp
     frame_gate.cpp
     thread.cpp
     thread_state.cpp
+    title_mixer.cpp
     xex_module.cpp
 )
 

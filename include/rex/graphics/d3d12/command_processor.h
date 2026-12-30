@@ -215,6 +215,9 @@ class D3D12CommandProcessor : public CommandProcessor {
   void IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbuffer_width,
                  uint32_t frontbuffer_height) override;
 
+  uint64_t RefreshMark() override;
+  void RefreshCompareAndReload(bool compare, uint64_t mark, const std::vector<RefreshRange>& buffers, RefreshResult& result) override;
+
   void OnPrimaryBufferEnd() override;
 
   Shader* LoadShader(xenos::ShaderType shader_type, uint32_t guest_address,
@@ -783,6 +786,7 @@ class D3D12CommandProcessor : public CommandProcessor {
   uint64_t pixel_constant_override_generation_ = 0;
   // pipeline_wait_budget_ms: how long this frame's draws have waited for pipelines so far.
   int64_t pipeline_wait_used_us_ = 0;
+  int64_t small_target_wait_used_us_ = 0;  // the same for pipeline_wait_small_targets
   // For d3d12_pipeline_stats.
   uint64_t pipeline_stats_frames_ = 0;
   uint64_t pipeline_skipped_draws_ = 0;

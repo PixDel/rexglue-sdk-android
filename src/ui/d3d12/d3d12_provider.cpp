@@ -9,13 +9,17 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <cctype>
 #include <cstdlib>
 #include <mutex>
+#include <string>
 #include <unordered_map>
 
 #include <rex/cvar.h>
 #include <rex/logging.h>
 #include <rex/math.h>
+#include <rex/string.h>
+#include <rex/system.h>
 #include <rex/ui/d3d12/d3d12_immediate_drawer.h>
 #include <rex/ui/d3d12/d3d12_presenter.h>
 #include <rex/ui/d3d12/d3d12_provider.h>
@@ -31,6 +35,11 @@ REXCVAR_DEFINE_BOOL(d3d12_gpu_validation, false, "UI/D3D12",
                     "for test runs)")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
+REXCVAR_DEFINE_BOOL(d3d12_gpu_validation_states, true, "UI/D3D12",
+                    "With d3d12_gpu_validation: resource states are validated as well. Off is much "
+                    "faster and still finds bad descriptors and descriptors of deleted resources")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
 REXCVAR_DEFINE_BOOL(d3d12_break_on_error, false, "UI/D3D12",
                     "Break on Direct3D 12 validation errors");
 
@@ -41,6 +50,12 @@ REXCVAR_DEFINE_INT32(d3d12_adapter, -1, "UI/D3D12",
                      "Index of the DXGI adapter to use, in EnumAdapters1's order (-2 for WARP; "
                      "-1 or any other negative value: the first physical adapter in Windows' "
                      "high-performance order)")
+    .lifecycle(rex::cvar::Lifecycle::kInitOnly);
+
+// The memory of new resources holds what was there before (faster to create), so a read of something never written shows
+// another thing at every start. To find that out with a player (TrapTeamRecomp #40: flickers at some starts only).
+REXCVAR_DEFINE_BOOL(d3d12_zeroed_memory, false, "UI/D3D12",
+                    "Clear the graphics memory of new resources, for finding wrong pictures")
     .lifecycle(rex::cvar::Lifecycle::kInitOnly);
 
 REXCVAR_DEFINE_INT32(d3d12_queue_priority, 1, "UI/D3D12",
@@ -61,15 +76,17 @@ bool D3D12Provider::IsD3D12APIAvailable() {
 std::unique_ptr<D3D12Provider> D3D12Provider::Create() {
   std::unique_ptr<D3D12Provider> provider(new D3D12Provider);
   if (!provider->Initialize()) {
-    rex::FatalError(
-        "Unable to initialize Direct3D 12 graphics subsystem.\n"
-        "\n"
-        "Ensure that you have the latest drivers for your GPU and it supports "
-        "Direct3D 12 with the feature level of at least 11_0.\n"
-        "\n"
-        "See https://xenia.jp/faq/ for more information and a list of "
-        "supported GPUs.");
-    return nullptr;
+    // A window, as every other start that can't go on: FatalError only writes to the console, which a
+    // game doesn't have, so it was just gone (Core of Light #345, an Intel HD Graphics 4000). Exit
+    // code 2 is "stopped with a message" for the launcher.
+    const std::string text = provider->failure_text_.empty()
+                                 ? "DirectX 12 could not be started on this PC. Installing the "
+                                   "current driver of the graphics card may help."
+                                 : provider->failure_text_;
+    REXLOG_ERROR("{}", text);
+    rex::FlushLogging();
+    rex::ShowSimpleMessageBox(rex::SimpleMessageBoxType::Error, text);
+    std::exit(2);
   }
   return provider;
 }
@@ -237,7 +254,17 @@ bool D3D12Provider::Initialize() {
         if (SUCCEEDED(debug_interface->QueryInterface(IID_PPV_ARGS(&debug1)))) {
           debug1->SetEnableGPUBasedValidation(TRUE);
           debug1->Release();
-          REXLOG_INFO("Direct3D 12 GPU-based validation enabled");
+          bool states = REXCVAR_GET(d3d12_gpu_validation_states);
+          ID3D12Debug2* debug2;
+          if (!states && SUCCEEDED(debug_interface->QueryInterface(IID_PPV_ARGS(&debug2)))) {
+            debug2->SetGPUBasedValidationFlags(
+                D3D12_GPU_BASED_VALIDATION_FLAGS_DISABLE_STATE_TRACKING);
+            debug2->Release();
+          } else {
+            states = true;
+          }
+          REXLOG_INFO("Direct3D 12 GPU-based validation enabled, resource states {}",
+                      states ? "too" : "left out");
         } else {
           REXLOG_WARN("Direct3D 12 GPU-based validation is not available");
         }
@@ -288,12 +315,19 @@ bool D3D12Provider::Initialize() {
     return dxgi_factory->EnumAdapters1(index, adapter_out);
   };
   uint32_t adapter_index = 0;
+  std::string cards_without, cards_with;  // the physical ones, for the player when none is taken
   IDXGIAdapter1* adapter = nullptr;
   while (enum_adapter(adapter_index, &adapter) == S_OK) {
     DXGI_ADAPTER_DESC1 adapter_desc;
     if (SUCCEEDED(adapter->GetDesc1(&adapter_desc))) {
-      if (SUCCEEDED(pfn_d3d12_create_device_(adapter, D3D_FEATURE_LEVEL_11_0, _uuidof(ID3D12Device),
-                                             nullptr))) {
+      const bool usable = SUCCEEDED(pfn_d3d12_create_device_(adapter, D3D_FEATURE_LEVEL_11_0,
+                                                             _uuidof(ID3D12Device), nullptr));
+      if (!(adapter_desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE)) {
+        std::string& cards = usable ? cards_with : cards_without;
+        cards += (cards.empty() ? "" : ", ") +
+                 rex::string::to_utf8(reinterpret_cast<const char16_t*>(adapter_desc.Description));
+      }
+      if (usable) {
         if (REXCVAR_GET(d3d12_adapter) >= 0) {
           if (adapter_index == REXCVAR_GET(d3d12_adapter)) {
             break;
@@ -317,7 +351,23 @@ bool D3D12Provider::Initialize() {
   if (adapter == nullptr) {
     REXLOG_ERROR(
         "Failed to get an adapter supporting Direct3D 12 with the feature "
-        "level of at least 11_0");
+        "level of at least 11_0 (cards without: {}; cards with: {}; d3d12_adapter {})",
+        cards_without.empty() ? "none" : cards_without, cards_with.empty() ? "none" : cards_with,
+        REXCVAR_GET(d3d12_adapter));
+    if (!cards_with.empty()) {
+      failure_text_ = "The setting d3d12_adapter points to a graphics card that can't be used. Take "
+                      "it out of the game's settings file, then the game finds the right card (" +
+                      cards_with + ").";
+    } else if (!cards_without.empty()) {
+      failure_text_ = "This game needs a graphics card with DirectX 12, and Windows reports none "
+                      "here.\n\nFound: " +
+                      cards_without +
+                      "\n\nA card from before about 2012 can't do it. With a newer one, install its "
+                      "current driver and start the game again.";
+    } else {
+      failure_text_ = "Windows has no driver for a graphics card on this PC. Install the driver of "
+                      "your graphics card, then start the game again.";
+    }
     dxgi_factory->Release();
     return false;
   }
@@ -398,6 +448,8 @@ bool D3D12Provider::Initialize() {
     }
     // The debug layer's messages into the log as well (they go to a debugger only otherwise), the
     // first three of each kind, so an unattended test run shows them (ID3D12InfoQueue1, Windows 11).
+    // A kind is the id and the text without its digits: GPU-based validation has one id for every
+    // resource in a wrong state, and the first one would hide the others.
     ID3D12InfoQueue1* d3d12_info_queue1;
     if (SUCCEEDED(d3d12_info_queue->QueryInterface(IID_PPV_ARGS(&d3d12_info_queue1)))) {
       DWORD cookie = 0;
@@ -405,10 +457,20 @@ bool D3D12Provider::Initialize() {
           [](D3D12_MESSAGE_CATEGORY, D3D12_MESSAGE_SEVERITY severity, D3D12_MESSAGE_ID id,
              LPCSTR description, void*) {
             static std::mutex mutex;
-            static std::unordered_map<int, int> seen;
+            static std::unordered_map<std::string, int> seen;
+            std::string kind = std::to_string(int(id)) + ":";
+            for (const char* c = description ? description : ""; *c; ++c) {
+              if (c[0] == '0' && c[1] == 'x') {
+                for (++c; std::isxdigit(uint8_t(c[1])); ++c) {
+                }
+              } else if (!std::isdigit(uint8_t(*c))) {
+                kind += *c;
+              }
+            }
             {
               std::lock_guard<std::mutex> lock(mutex);
-              if (++seen[int(id)] > 3) return;
+              // At most 200 kinds, against a flood in the log.
+              if ((seen.size() >= 200 && !seen.count(kind)) || ++seen[kind] > 3) return;
             }
             const char* level = severity <= D3D12_MESSAGE_SEVERITY_ERROR ? "error"
                                 : severity == D3D12_MESSAGE_SEVERITY_WARNING ? "warning"
@@ -475,7 +537,8 @@ bool D3D12Provider::Initialize() {
   // the availability of ID3D12Device8 or D3D12_FEATURE_D3D12_OPTIONS7).
   heap_flag_create_not_zeroed_ = D3D12_HEAP_FLAG_NONE;
   D3D12_FEATURE_DATA_D3D12_OPTIONS7 options7;
-  if (SUCCEEDED(
+  if (!REXCVAR_GET(d3d12_zeroed_memory) &&
+      SUCCEEDED(
           device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS7, &options7, sizeof(options7)))) {
     heap_flag_create_not_zeroed_ = D3D12_HEAP_FLAG_CREATE_NOT_ZEROED;
   }

@@ -380,6 +380,11 @@ void SDLAudioDriver::PacerMain() {
   }
 }
 
+size_t SDLAudioDriver::queued_frames() {
+  std::unique_lock<std::mutex> guard(frames_mutex_);
+  return frames_queued_.size();
+}
+
 void SDLAudioDriver::Shutdown() {
   silent_running_ = false;
   if (silent_thread_.joinable()) silent_thread_.join();

@@ -80,6 +80,15 @@ REXCVAR_DEFINE_BOOL(d3d12_swap_no_wait, true, "GPU/D3D12",
 // Type-0 packets bring whole blocks of render state with every draw; stored one register at a time
 // through the virtual WriteRegister, they were about 9 % of the command thread's time in Spyro's
 // Adventure's busy levels (13 of 150 samples).
+// Skylanders Trap Team at 2x flickers on GeForce cards, only while the card has no pause between two frames (TrapTeamRecomp
+// #40; not on a Radeon at its limit, not at 1x). The caches drop their pending UAV barriers at a new submission, because
+// ExecuteCommandLists should be a full barrier; this finds out whether that holds there.
+REXCVAR_DEFINE_INT32(d3d12_submission_barrier, 0, "GPU/D3D12",
+                     "Between two submissions: 0 nothing (ExecuteCommandLists is a full barrier), 1 a UAV and an "
+                     "aliasing barrier for everything at the end, 2 also wait for the card before the next one (slow, to find an error)")
+    .range(0, 2)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+
 REXCVAR_DEFINE_BOOL(d3d12_register_ranges_bulk, true, "GPU/D3D12",
                     "Store blocks of render state registers in one go (none of them does anything "
                     "on a write)")
@@ -92,6 +101,11 @@ REXCVAR_DEFINE_INT32(pipeline_wait_budget_ms, 4, "GPU",
                      "With async shader compilation: how long per frame draws may wait for a "
                      "pipeline still being created before they are skipped (0 = skip at once)")
     .range(0, 50)
+    .lifecycle(rex::cvar::Lifecycle::kHotReload);
+REXCVAR_DEFINE_BOOL(pipeline_wait_small_targets, true, "GPU",
+                    "Draws into render targets at most one EDRAM tile wide (light and colour ramps) "
+                    "always wait for their pipeline: skipped, everything lit by them has the wrong "
+                    "colour, not one object missing")
     .lifecycle(rex::cvar::Lifecycle::kHotReload);
 
 namespace rex::graphics::d3d12 {
@@ -2020,6 +2034,7 @@ void D3D12CommandProcessor::IssueSwap(uint32_t frontbuffer_ptr, uint32_t frontbu
   InvalidateAllVertexBufferResidency();
   // A new frame gets the whole pipeline_wait_budget_ms again.
   pipeline_wait_used_us_ = 0;
+  small_target_wait_used_us_ = 0;
   if (REXCVAR_GET(d3d12_pipeline_stats) && ++pipeline_stats_frames_ % 300 == 0) {
     const PipelineCache::CreationStats stats = pipeline_cache_->TakeCreationStats();
     REXGPU_INFO(
@@ -2572,7 +2587,22 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     // -> 7 per run with 4 ms, the rest in loading screens).
     ID3D12PipelineState* waited = nullptr;
     const int64_t budget_us = int64_t(REXCVAR_GET(pipeline_wait_budget_ms)) * 1000;
-    if (pipeline_wait_used_us_ < budget_us) {
+    // A ramp is worth a longer wait than an object (Trap Team #40); the limit is there so that a
+    // broken driver or a long queue of new pipelines can't hold the game. It is one for the whole
+    // frame: several new small effects at once would add up to seconds otherwise.
+    constexpr int64_t kSmallTargetWaitUs = 250000;
+    const uint32_t surface_pitch = regs.Get<reg::RB_SURFACE_INFO>().surface_pitch;
+    if (REXCVAR_GET(pipeline_wait_small_targets) && surface_pitch != 0 &&
+        surface_pitch <= xenos::kEdramTileWidthSamples &&
+        small_target_wait_used_us_ < kSmallTargetWaitUs) {
+      const auto wait_start = std::chrono::steady_clock::now();
+      waited = pipeline_cache_->WaitForPipeline(
+          pipeline_handle, wait_start + std::chrono::microseconds(kSmallTargetWaitUs -
+                                                                  small_target_wait_used_us_));
+      small_target_wait_used_us_ += std::chrono::duration_cast<std::chrono::microseconds>(
+                                        std::chrono::steady_clock::now() - wait_start)
+                                        .count();
+    } else if (pipeline_wait_used_us_ < budget_us) {
       const auto wait_start = std::chrono::steady_clock::now();
       waited = pipeline_cache_->WaitForPipeline(
           pipeline_handle,
@@ -2583,6 +2613,7 @@ bool D3D12CommandProcessor::IssueDraw(xenos::PrimitiveType primitive_type, uint3
     }
     if (!waited) {
       ++pipeline_skipped_draws_;
+      ++left_out_draws_;
       return true;
     }
   }
@@ -3669,8 +3700,12 @@ bool D3D12CommandProcessor::BeginSubmission(bool is_guest_command) {
   // Check the fence - needed for all kinds of submissions (to reclaim transient
   // resources early) and specifically for frames (not to queue too many), and
   // await the availability of the current frame.
-  CheckSubmissionFence(is_opening_frame ? closed_frame_submissions_[frame_current_ % kQueueFrames]
-                                        : 0);
+  uint64_t await_submission =
+      is_opening_frame ? closed_frame_submissions_[frame_current_ % kQueueFrames] : 0;
+  if (REXCVAR_GET(d3d12_submission_barrier) > 1 && !submission_open_ && submission_current_) {
+    await_submission = submission_current_ - 1;
+  }
+  CheckSubmissionFence(await_submission);
   // TODO(Triang3l): If failed to await (completed submission < awaited frame
   // submission), do something like dropping the draw command that wanted to
   // open the frame.
@@ -3803,6 +3838,13 @@ bool D3D12CommandProcessor::EndSubmission(bool is_swap) {
     }
 
     pipeline_cache_->EndSubmission();
+
+    if (REXCVAR_GET(d3d12_submission_barrier) > 0) {
+      // No resource: every UAV access before it ends before the ones after it, in the next list too. The same for buffers
+      // that share memory (the scaled resolve buffers overlap).
+      PushUAVBarrier(nullptr);
+      PushAliasingBarrier(nullptr, nullptr);
+    }
 
     // Submit barriers now because resources with the queued barriers may be
     // destroyed between frames.
@@ -4873,7 +4915,10 @@ bool D3D12CommandProcessor::UpdateBindings(const D3D12Shader* vertex_shader,
           texture_cache_bindless_sampler_map_.clear();
           deferred_command_list_.SetDescriptorHeaps(view_bindless_heap_,
                                                     sampler_bindless_heap_current_);
-          current_graphics_root_up_to_date_ &= ~(1u << kRootParameter_Bindless_SamplerHeap);
+          // Setting the heaps unsets both of them, so the view heap's tables are set again too.
+          current_graphics_root_up_to_date_ &= ~((1u << kRootParameter_Bindless_SamplerHeap) |
+                                                 (1u << kRootParameter_Bindless_ViewHeap) |
+                                                 (1u << kRootParameter_Bindless_SharedMemory));
         }
         bool samplers_overflowed = false;
         if (sampler_count_vertex && !cbuffer_binding_descriptor_indices_vertex_.up_to_date) {
@@ -5316,6 +5361,52 @@ void D3D12CommandProcessor::EvictOldReadbackBuffers(
     }
     it = buffer_map.erase(it);
   }
+}
+
+uint64_t D3D12CommandProcessor::RefreshMark() { return texture_cache_->current_submission_index(); }
+
+void D3D12CommandProcessor::RefreshCompareAndReload(bool compare, uint64_t mark, const std::vector<RefreshRange>& buffers,
+                                                    RefreshResult& result) {
+  // A buffer of its own, gone afterwards: the one of RequestReadbackBuffer would stay this big.
+  class Card final : public RefreshCard {
+   public:
+    explicit Card(D3D12CommandProcessor& processor) : processor_(processor) {}
+    ~Card() override { Unmap(); }
+    bool Begin(uint64_t bytes) override {
+      Unmap();
+      buffer_.Reset();
+      D3D12_RESOURCE_DESC desc;
+      ui::d3d12::util::FillBufferResourceDesc(desc, bytes, D3D12_RESOURCE_FLAG_NONE);
+      const ui::d3d12::D3D12Provider& provider = processor_.GetD3D12Provider();
+      return SUCCEEDED(provider.GetDevice()->CreateCommittedResource(&ui::d3d12::util::kHeapPropertiesReadback,
+                                                                     provider.GetHeapFlagCreateNotZeroed(), &desc,
+                                                                     D3D12_RESOURCE_STATE_COPY_DEST, nullptr, IID_PPV_ARGS(&buffer_))) &&
+             processor_.BeginSubmission(true);
+    }
+    void CopyPages(uint32_t address, uint32_t size, uint64_t offset) override {
+      processor_.shared_memory_->UseAsCopySource();
+      processor_.SubmitBarriers();
+      processor_.deferred_command_list_.D3DCopyBufferRegion(buffer_.Get(), offset, processor_.shared_memory_->GetBuffer(), address, size);
+    }
+    void* buffer() override { return buffer_.Get(); }
+    const uint8_t* End() override {
+      void* mapping = nullptr;
+      if (!processor_.AwaitAllQueueOperationsCompletion() || FAILED(buffer_->Map(0, nullptr, &mapping))) return nullptr;
+      mapped_ = true;
+      return static_cast<const uint8_t*>(mapping);
+    }
+
+   private:
+    void Unmap() {
+      if (!std::exchange(mapped_, false)) return;
+      const D3D12_RANGE nothing_written = {};
+      buffer_->Unmap(0, &nothing_written);
+    }
+    D3D12CommandProcessor& processor_;
+    Microsoft::WRL::ComPtr<ID3D12Resource> buffer_;
+    bool mapped_ = false;
+  } card(*this);
+  RefreshShared(*shared_memory_, *texture_cache_, card, compare, mark, buffers, result);
 }
 
 ID3D12Resource* D3D12CommandProcessor::RequestReadbackBuffer(uint32_t size) {

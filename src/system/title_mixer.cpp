@@ -14,6 +14,7 @@
 #include <memory>
 
 #include <rex/logging.h>
+#include <rex/system/xthread.h>
 #include <rex/thread.h>
 
 namespace rex::system::title_mixer {
@@ -44,8 +45,11 @@ State& Get() {
   return state;
 }
 
+bool (*other_output)(uint32_t start_context) = nullptr;
+
 struct ThisThread {
   MixerWatch::Row row;
+  bool asked = false, other = false;  // SetOtherOutput
   bool mixer = false;
   Clock::time_point woke{};
   uint32_t looks = 0;
@@ -66,6 +70,14 @@ void Raise(std::atomic<uint64_t>& worst, uint64_t ns) {
   if (ns > worst.load(std::memory_order_relaxed)) worst.store(ns, std::memory_order_relaxed);
 }
 
+// Which of the title's threads this is, for the log: what it runs, and with what.
+void Name(const char* what) {
+  XThread* thread = XThread::GetCurrentThread();
+  if (!thread || !thread->creation_params()) return;
+  REXSYS_INFO("{}: thread {:08X}, start {:08X}, context {:08X}", what, thread->thread_id(),
+              thread->creation_params()->start_address, thread->creation_params()->start_context);
+}
+
 double Ms(std::atomic<uint64_t>& ns) {
   return ns.exchange(0, std::memory_order_relaxed) / 1e6;
 }
@@ -76,9 +88,25 @@ MixerWatch& Watch() {
   return Get().watch;
 }
 
+void SetOtherOutput(bool (*other)(uint32_t start_context)) {
+  other_output = other;
+}
+
 void Sleep(std::chrono::milliseconds duration) {
-  State& state = Get();
   ThisThread& self = this_thread;
+  if (!self.asked) {
+    self.asked = true;
+    XThread* thread = XThread::GetCurrentThread();
+    if (other_output && thread && thread->creation_params()) {
+      self.other = other_output(thread->creation_params()->start_context);
+      if (self.other) Name("Mixes sound for another output");
+    }
+  }
+  if (self.other) {
+    rex::thread::Sleep(duration);
+    return;
+  }
+  State& state = Get();
   const Clock::time_point asleep = Clock::now();
   const bool had_two = state.watch.two();
   const bool was_mixer = self.mixer;
@@ -86,11 +114,13 @@ void Sleep(std::chrono::milliseconds duration) {
   if (!self.mixer) {
     if (!had_two && state.watch.two()) {
       REXSYS_WARN("Two of the game's threads look like its sound mixer; the sound callback waits for neither");
+      Name("The second sound mixer");
     }
     rex::thread::Sleep(duration);
     return;
   }
 
+  if (!was_mixer) Name("The sound mixer");
   if (state.caller_waits.load()) state.mixed->Set();
   if (was_mixer) {
     const uint64_t mixing = Ns(asleep - self.woke);
